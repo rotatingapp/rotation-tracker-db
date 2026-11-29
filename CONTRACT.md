@@ -74,8 +74,15 @@ ID and reverses the whole save, or refuses and changes nothing (X-04 replay fixt
   without changing Undo.
 - **New `rotations` columns:** rows deleted before a `NOT NULL` column is added can't be
   restored, so Undo fails without changing anything.
-- **Crew app:** a restored rotation has its original `id` and a new `updated_at`.
-  Acknowledgements aren't restored because managers can't write them.
+- **Crew app:** a restored rotation keeps its original `id`, but `created_at` and
+  `updated_at` are set to the time of the Undo. Crew devices skip rows created before they
+  last cleared their schedule, so an old `created_at` could leave it hidden.
+- **Acknowledgements** aren't restored because managers can't write them. A crew dashboard
+  that's already open may not ask for one again until it's reopened.
+- **Later changes:** any later write to one of the save's rotations blocks Undo, even if
+  that write has been undone. Undoing a newer save of the same rotation doesn't make the
+  older save undoable. A locked or partner onboard row that overlaps a restored one also
+  blocks Undo if it changed after the save, even if it already overlapped.
 - **SQLSTATE `RT409`:** the schedule has changed, so nothing was saved or undone.
 
 ---
@@ -108,7 +115,7 @@ These columns exist on the tables above but are **not consumed cross-app**. They
 
 | Table | Safe Columns | Reason |
 |-------|-------------|--------|
-| `rotations` | `notes, location, partnership_id, share_link_id, timezone` | Not returned by `get_vessel_rotations` or referenced in manager RPCs |
+| `rotations` | `partnership_id, share_link_id, timezone` | Not returned by `get_vessel_rotations` or used by name in manager RPCs. Undo (021) restores whole rows, so read that section before changing any `rotations` column |
 | `profiles` | `default_timezone, settings, created_at, updated_at` | Not in any lookup RPC return types |
 
 ### On management-owned tables (crew app does not read these)
@@ -122,7 +129,9 @@ These columns exist on the tables above but are **not consumed cross-app**. They
 | `organizations` | `created_by, created_at, updated_at, settings` | Not consumed by crew app |
 | `crew_positions` | `org_id, created_at, updated_at` | Not in crew app position display |
 | `crew_assignments` | `created_at, updated_at, created_by` | Not used in crew app assignment detection |
-| `rotation_audit` | **entire table** | Crew app does not read audit rows |
+
+`rotation_audit` is **not** safe to change freely. The crew app doesn't read it, but Undo
+depends on it (see "Batch saves and Undo").
 
 ---
 
@@ -164,6 +173,6 @@ Revisit after ~30 days (early August 2026) and drop the ones still at zero:
 
 ---
 
-*Last updated: 2026-07-04*
+*Last updated: 2026-11-29*
 *Schema repo: `rotation-tracker-db` (git submodule at `./db` in both apps)*
 *Supabase project: `yuhdlfnvxhgeyemfmyjo.supabase.co`*

@@ -508,6 +508,12 @@ CREATE FUNCTION pg_temp.snap() RETURNS JSONB LANGUAGE sql AS $$
   WHERE r.user_id IN (pg_temp.id('a'), pg_temp.id('b'), pg_temp.id('c'))
 $$;
 
+-- The same, without the two times that a restore sets to now
+CREATE FUNCTION pg_temp.content(p JSONB) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT COALESCE(jsonb_agg(e - 'updated_at' - 'created_at' ORDER BY e->>'id'), '[]')
+  FROM jsonb_array_elements(p) e WHERE e->>'id' <> md5('x04-theirs')::uuid::text
+$$;
+
 -- Run one statement as a signed-in user, then switch back
 CREATE FUNCTION pg_temp.run_as(p_who TEXT, p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
 DECLARE v TEXT;
@@ -602,7 +608,14 @@ INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_me
   (pg_temp.id('rb'), pg_temp.id('b'), '2030-01-10', '2030-01-12', 'onboard', 'crew_a', NULL, NULL,
    'UTC', 'crew', false, false, '2029-01-01', '2029-01-01'),
   (pg_temp.id('rc'), pg_temp.id('c'), '2030-01-01', '2030-01-28', 'onboard', 'crew_a', NULL, NULL,
-   'UTC', 'crew', false, false, '2029-01-01', '2029-01-01');
+   'UTC', 'crew', false, false, '2029-01-01', '2029-01-01'),
+  (pg_temp.id('m1'), pg_temp.id('a'), '2031-01-01', '2031-01-10', 'off', 'crew_a', NULL, NULL,
+   'UTC', NULL, NULL, false, '2029-01-01', '2029-01-01'),
+  (pg_temp.id('m2'), pg_temp.id('a'), '2031-01-11', '2031-01-20', 'travel', 'crew_b', 'n2', 'l2',
+   'UTC', 'manager', false, true, '2029-01-02', '2029-01-01'),
+  (pg_temp.id('m3'), pg_temp.id('a'), '2031-01-21', '2031-01-30', 'off', 'crew_a', NULL, NULL,
+   'UTC', 'crew', false, false, '2029-01-03', '2029-01-01');
+UPDATE rotations SET is_projected = true WHERE id = pg_temp.id('m1');
 INSERT INTO x04 VALUES ('start', pg_temp.snap()::text);
 COMMIT;
 
@@ -635,7 +648,56 @@ SELECT pg_temp.refused('both partners onboard in one plan', 'm1',
 SELECT pg_temp.refused('dates the wrong way round', 'm1',
   pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-05', '2030-06-01', 'off'))), 'P0001', 'Invalid date range');
 SELECT pg_temp.refused('an empty save', 'm1', pg_temp.save_sql('[]'), 'P0001', 'Nothing to save');
+SELECT pg_temp.refused('an empty id in the delete list', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off')), ARRAY[NULL::uuid]),
+  'RT409', 'schedule has changed');
+SELECT pg_temp.refused('a row ending on a locked row''s first day', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-02-25', '2030-03-01', 'off'))), 'P0001', 'overlaps locked');
+SELECT pg_temp.refused('a row starting on a locked row''s last day', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-03-28', '2030-03-30', 'off'))), 'P0001', 'overlaps locked');
+SELECT pg_temp.refused('a manager writing to the audit log', 'm1',
+  format($q$INSERT INTO public.rotation_audit (rotation_id, user_id, actor_id, actor_role, action, batch_id)
+           VALUES (gen_random_uuid(), %L, %L, 'manager', 'DELETE', gen_random_uuid())$q$, pg_temp.id('a'), pg_temp.id('m1')),
+  '42501', 'row-level security');
 COMMIT;
+
+-- Both functions run as their owner, so callers mustn't be able to change where they look up tables
+SELECT pg_temp.ok('both batch functions fix their search_path',
+  (SELECT count(*) = 2 FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+      AND proname IN ('manager_apply_rotation_batch', 'manager_undo_rotation_batch')
+      AND prosecdef AND 'search_path=public' = ANY(proconfig)));
+
+-- ── Saves that must be allowed (rolled back afterwards) ─────────────────────
+BEGIN;
+SELECT pg_temp.save('ok1', jsonb_build_array(
+  pg_temp.row_json('b', '2030-03-01', '2030-03-03', 'off'),       -- only a is locked then
+  pg_temp.row_json('b', '2032-01-01', '2032-01-05', 'off'),
+  pg_temp.row_json('a', '2032-01-03', '2032-01-08', 'onboard'),   -- the partner is off
+  pg_temp.row_json('b', '2032-01-03', '2032-01-08', 'travel'))); -- only onboard clashes
+UPDATE crew_assignments SET end_date = CURRENT_DATE - 1 WHERE user_id = pg_temp.id('b');
+SELECT pg_temp.save('ok2', jsonb_build_array(
+  pg_temp.row_json('a', '2030-01-10', '2030-01-12', 'onboard'))); -- the partner has left
+ROLLBACK;
+
+-- ── A row that appears while the save is checking permissions ───────────────
+-- Stands in for another session committing the row at that moment: the manager
+-- check adds another org's row just after the save has locked the ids it listed.
+-- It must not be deleted, because nobody checked or locked it. All rolled back.
+BEGIN;
+ALTER FUNCTION public.is_manager_of_user(UUID) RENAME TO x04_real_manager_check;
+CREATE FUNCTION public.is_manager_of_user(p_target_user_id UUID) RETURNS BOOLEAN
+LANGUAGE plpgsql SECURITY DEFINER VOLATILE SET search_path = public AS $$
+BEGIN
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member)
+  VALUES (md5('x04-late')::uuid, md5('x04-c')::uuid, '2030-08-01', '2030-08-02', 'off', 'crew_a')
+  ON CONFLICT (id) DO NOTHING;
+  RETURN x04_real_manager_check(p_target_user_id);
+END $$;
+GRANT EXECUTE ON FUNCTION public.is_manager_of_user(UUID) TO authenticated;
+SELECT pg_temp.refused('deleting a row that appeared after the permission check', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off')), ARRAY[pg_temp.id('late')]),
+  'RT409', 'schedule has changed');
+ROLLBACK;
 
 -- ── A save for both members that also replaces a row ────────────────────────
 BEGIN;
@@ -684,23 +746,68 @@ COMMIT;
 
 BEGIN;
 DO $$
-DECLARE
-  -- Only updated_at may differ, so crew devices pick up the restored row
-  v_strip CONSTANT TEXT := 'updated_at';
 BEGIN
   -- r1 already overlapped the partner's onboard row, so that must not block Undo
   PERFORM pg_temp.run_as('m1', pg_temp.undo_sql('s1'));
   PERFORM pg_temp.ok('Undo restores every original exactly and keeps the row added since',
-    (SELECT jsonb_agg(e - v_strip ORDER BY e->>'id') FROM jsonb_array_elements(pg_temp.snap()) e WHERE e->>'id' <> pg_temp.id('theirs')::text)
-    = (SELECT jsonb_agg(e - v_strip ORDER BY e->>'id') FROM jsonb_array_elements((SELECT v::jsonb FROM x04 WHERE k = 'start')) e)
+    pg_temp.content(pg_temp.snap()) = pg_temp.content((SELECT v::jsonb FROM x04 WHERE k = 'start'))
     AND EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id('theirs')));
-  PERFORM pg_temp.ok('the restored row looks updated',
-    (SELECT updated_at = now() FROM rotations WHERE id = pg_temp.id('r1')));
+  -- Crew devices skip rows updated before their copy or created before their last reset
+  PERFORM pg_temp.ok('the restored row looks new to crew devices',
+    (SELECT updated_at = now() AND created_at = now() FROM rotations WHERE id = pg_temp.id('r1')));
+  PERFORM pg_temp.ok('rows outside the save keep their times',
+    (SELECT created_at = '2029-01-01' AND updated_at = '2029-01-01' FROM rotations WHERE id = pg_temp.id('r3')));
 END $$;
 COMMIT;
 
 BEGIN;
 SELECT pg_temp.refused('a second Undo', 'm1', pg_temp.undo_sql('s1'), 'RT409', 'can''t be undone');
+COMMIT;
+
+-- ── Saves that remove several rows, or only one member's rows ───────────────
+BEGIN;
+SELECT pg_temp.save('many', jsonb_build_array(pg_temp.row_json('a', '2031-01-01', '2031-01-30', 'handover')),
+  ARRAY[pg_temp.id('m3'), pg_temp.id('m1'), pg_temp.id('m2')]);
+COMMIT;
+BEGIN;
+SELECT pg_temp.run_as('m1', pg_temp.undo_sql('many'));
+SELECT pg_temp.ok('Undo restores all three rows exactly',
+  pg_temp.content(pg_temp.snap()) = pg_temp.content((SELECT v::jsonb FROM x04 WHERE k = 'start')));
+COMMIT;
+
+BEGIN;
+SELECT pg_temp.save('left', '[]', ARRAY[pg_temp.id('rb')]);
+UPDATE crew_assignments SET end_date = CURRENT_DATE - 1 WHERE user_id = pg_temp.id('b');
+SELECT pg_temp.refused('Undo after a member whose row was only deleted has left', 'm1',
+  pg_temp.undo_sql('left'), 'P0001', 'Not authorized');
+UPDATE crew_assignments SET end_date = NULL WHERE user_id = pg_temp.id('b');
+SELECT pg_temp.run_as('m1', pg_temp.undo_sql('left'));
+COMMIT;
+
+-- r1 and rb are partners' onboard rows that already overlapped. Restoring one
+-- must not look like a new clash when the other is restored.
+BEGIN;
+SELECT pg_temp.save('pair', '[]', ARRAY[pg_temp.id('r1'), pg_temp.id('rb')]);
+COMMIT;
+BEGIN;
+SELECT pg_temp.run_as('m1', pg_temp.undo_sql('pair'));
+SELECT pg_temp.ok('Undo restores both partners'' overlapping rows',
+  pg_temp.content(pg_temp.snap()) = pg_temp.content((SELECT v::jsonb FROM x04 WHERE k = 'start')));
+COMMIT;
+
+-- ── A newer save replaced this save's row ───────────────────────────────────
+BEGIN;
+SELECT pg_temp.save('older', jsonb_build_array(pg_temp.row_json('a', '2031-06-01', '2031-06-05', 'off')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.save('newer', '[]', ARRAY(SELECT id FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = '2031-06-01'));
+COMMIT;
+BEGIN;
+SELECT pg_temp.refused('Undo of the older save first', 'm1', pg_temp.undo_sql('older'), 'RT409', 'can''t be undone');
+SELECT pg_temp.run_as('m1', pg_temp.undo_sql('newer'));
+-- Its row is back, but it has been deleted and restored since, so it still counts as changed
+SELECT pg_temp.refused('Undo of the older save after undoing the newer one', 'm1',
+  pg_temp.undo_sql('older'), 'RT409', 'can''t be undone');
 COMMIT;
 
 -- ── A save that only deletes: Undo must not bring the row back twice ────────
@@ -716,6 +823,10 @@ SELECT pg_temp.refused('a second Undo of an erase', 'm1', pg_temp.undo_sql('eras
 COMMIT;
 BEGIN;
 SELECT pg_temp.run_as('m1', format('SELECT public.manager_delete_rotation(%L)', pg_temp.id('r4')));
+-- A transaction that started before the save but wrote after it has an earlier
+-- created_at. Only seq shows the real order.
+UPDATE rotation_audit SET created_at = '2020-01-01'
+ WHERE rotation_id = pg_temp.id('r4') AND batch_id IS NULL;
 COMMIT;
 BEGIN;
 SELECT pg_temp.refused('an old Undo after the row was deleted again', 'm1', pg_temp.undo_sql('erase'), 'RT409', 'can''t be undone');
@@ -768,9 +879,17 @@ BEGIN;
 SELECT pg_temp.save('gap2', '[]', ARRAY[pg_temp.id('r3')]);
 COMMIT;
 BEGIN;
-SELECT pg_temp.save('newlock', jsonb_build_array(pg_temp.row_json('a', '2030-04-05', '2030-04-06', 'off')));
+-- Another member's locked days don't matter (rolled back)
+SELECT pg_temp.save('otherlock', jsonb_build_array(pg_temp.row_json('b', '2030-04-01', '2030-04-02', 'off')));
 SELECT pg_temp.run_as('m1', format('SELECT public.manager_set_rotation_lock(%L, true)',
-  (SELECT id FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = '2030-04-05')));
+  (SELECT id FROM rotations WHERE user_id = pg_temp.id('b') AND start_date = '2030-04-01')));
+SELECT pg_temp.run_as('m1', pg_temp.undo_sql('gap2'));
+ROLLBACK;
+BEGIN;
+-- Overlaps only r3's last day
+SELECT pg_temp.save('newlock', jsonb_build_array(pg_temp.row_json('a', '2030-04-10', '2030-04-12', 'off')));
+SELECT pg_temp.run_as('m1', format('SELECT public.manager_set_rotation_lock(%L, true)',
+  (SELECT id FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = '2030-04-10')));
 COMMIT;
 BEGIN;
 SELECT pg_temp.refused('Undo over a row locked since', 'm1', pg_temp.undo_sql('gap2'), 'RT409', 'can''t be undone');
@@ -779,6 +898,11 @@ COMMIT;
 BEGIN;
 SELECT pg_temp.save('gap3', '[]', ARRAY[pg_temp.id('r1')]);
 COMMIT;
+BEGIN;
+-- Only onboard days clash, so a partner who's off doesn't matter (rolled back)
+SELECT pg_temp.save('partneroff', jsonb_build_array(pg_temp.row_json('b', '2030-01-20', '2030-01-22', 'off')));
+SELECT pg_temp.run_as('m1', pg_temp.undo_sql('gap3'));
+ROLLBACK;
 BEGIN;
 SELECT pg_temp.save('partner', jsonb_build_array(pg_temp.row_json('b', '2030-01-20', '2030-01-22', 'onboard')));
 COMMIT;

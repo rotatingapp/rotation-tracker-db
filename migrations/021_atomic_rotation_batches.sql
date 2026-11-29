@@ -13,6 +13,7 @@
 --
 -- Undo never uses row contents or rotation ids from the caller. Deleted rows
 -- come back from rotation_audit.before_data, keeping their ids and details.
+-- Only created_at and updated_at change: both are set to the time of the Undo.
 -- Acknowledgements can't be restored because managers must never be able to
 -- write them (see 020), so the member has to acknowledge the row again.
 --
@@ -127,8 +128,11 @@ BEGIN
   END IF;
 
   -- Lock the rows being replaced, in a fixed order, so nobody can lock or edit
-  -- them between the checks below and the delete.
+  -- them between the checks below and the delete. Count the rows locked HERE. A
+  -- later count could include a row that appeared after the permission check,
+  -- which would then be deleted without anyone checking or locking it.
   PERFORM 1 FROM rotations WHERE id = ANY(v_delete_ids) ORDER BY id FOR UPDATE;
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
 
   -- P-02: the caller must actively manage everyone involved. A missing user_id
   -- gives NULL, which must be refused too.
@@ -142,7 +146,6 @@ BEGIN
     END IF;
   END LOOP;
 
-  SELECT count(*) INTO v_deleted FROM rotations WHERE id = ANY(v_delete_ids);
   IF v_deleted <> cardinality(v_delete_ids) THEN
     RAISE EXCEPTION 'The schedule has changed: a rotation being replaced no longer exists'
       USING ERRCODE = 'RT409';
@@ -311,8 +314,9 @@ BEGIN
   LOOP
     v_old := jsonb_populate_record(NULL::rotations, v_before);
 
-    -- Only overlaps that appeared after the save block the restore. Otherwise
-    -- a row that already overlapped something could never be restored.
+    -- Only a row that has changed since the save can block the restore, even if
+    -- it overlapped before that change. If unchanged rows could block it too, a
+    -- row that already overlapped something could never be restored.
     IF EXISTS (
       SELECT 1 FROM rotations r
        WHERE r.user_id = v_old.user_id
@@ -321,7 +325,7 @@ BEGIN
          AND EXISTS (SELECT 1 FROM rotation_audit a
                       WHERE a.rotation_id = r.id AND a.seq > v_batch_seq)
     ) THEN
-      RAISE EXCEPTION 'This save can''t be undone: those days have been locked since'
+      RAISE EXCEPTION 'This save can''t be undone: a locked rotation on those days has changed since'
         USING ERRCODE = 'RT409';
     END IF;
 
@@ -343,15 +347,19 @@ BEGIN
            AND (partner_ca.end_date IS NULL OR partner_ca.end_date >= CURRENT_DATE)
            AND r.rotation_type = 'onboard'
            AND NOT (r.end_date < v_old.start_date OR r.start_date > v_old.end_date)
+           AND r.id <> ALL(v_deleted_ids) -- rows this Undo has just put back
            AND EXISTS (SELECT 1 FROM rotation_audit a
                         WHERE a.rotation_id = r.id AND a.seq > v_batch_seq)
       ) THEN
-        RAISE EXCEPTION 'This save can''t be undone: the partner has been put onboard on those days since'
+        RAISE EXCEPTION 'This save can''t be undone: the partner''s onboard days have changed since'
           USING ERRCODE = 'RT409';
       END IF;
     END IF;
 
-    v_old.updated_at := now(); -- so crew devices pick up the restored row
+    -- Crew devices skip rows not updated since their own copy, and rows created
+    -- before they last cleared their schedule. Set both so they show this row.
+    v_old.created_at := now();
+    v_old.updated_at := now();
     INSERT INTO rotations SELECT v_old.*;
   END LOOP;
 END;
