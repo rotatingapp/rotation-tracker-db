@@ -145,7 +145,8 @@ BEGIN
   -- Call is_manager_of_user — must return FALSE for ended assignment (P-02)
   SELECT is_manager_of_user(v_crew_id) INTO v_result;
 
-  -- Clean up test data
+  -- Clean up as superuser: RLS would block or hide these rows for the manager
+  PERFORM set_config('role', 'postgres', true);
   DELETE FROM crew_assignments WHERE user_id = v_crew_id;
   DELETE FROM crew_positions WHERE vessel_id = v_vessel_id;
   DELETE FROM vessels WHERE id = v_vessel_id;
@@ -232,20 +233,18 @@ BEGIN
     WHEN insufficient_privilege THEN
       -- Expected: RLS correctly blocked the self-write (SQLSTATE 42501)
       v_insert_ok := false;
-    WHEN others THEN
-      -- Other errors are also acceptable (e.g., check constraint violation)
-      v_insert_ok := false;
+      -- Any other error (e.g. a constraint) fails the fixture: RLS wasn't what blocked it
   END;
 
-  -- Clean up test data
+  -- Clean up as superuser: RLS would block or hide these rows for the manager
+  PERFORM set_config('role', 'postgres', true);
+  DELETE FROM rotations WHERE user_id = v_manager_id AND created_via = 'manager';
   DELETE FROM crew_assignments WHERE position_id = v_position_id;
   DELETE FROM crew_positions WHERE id = v_position_id;
   DELETE FROM vessels WHERE id = v_vessel_id;
   DELETE FROM org_memberships WHERE org_id = v_org_id;
   DELETE FROM organizations WHERE id = v_org_id;
   DELETE FROM auth.users WHERE id IN (v_manager_id, v_crew_id);
-  -- Also clean up any rotation that may have been inserted
-  DELETE FROM rotations WHERE user_id = v_manager_id AND created_via = 'manager';
 
   IF v_insert_ok THEN
     RAISE EXCEPTION 'P-04 FIXTURE FAILED: RLS allowed manager to INSERT rotation with own user_id. The NEW.user_id != (SELECT auth.uid()) guard is missing or incorrect in the manager INSERT policy.';
@@ -364,7 +363,6 @@ BEGIN
     v_insert_ok := true;
   EXCEPTION
     WHEN insufficient_privilege THEN v_insert_ok := false;
-    WHEN others THEN v_insert_ok := false;
   END;
 
   PERFORM set_config('role', 'postgres', true);
@@ -452,7 +450,7 @@ BEGIN
     INSERT INTO rotation_acks (rotation_id, user_id, delivered_at, acknowledged_at)
     VALUES (v_rotation_id, v_crew_a_id, now(), now());
     v_ok := true;
-  EXCEPTION WHEN others THEN v_ok := false;
+  EXCEPTION WHEN insufficient_privilege THEN v_ok := false;
   END;
   IF v_ok THEN
     RAISE EXCEPTION 'X-03 FIXTURE FAILED: a manager inserted an ack for a crew member — acks are fakeable';
@@ -465,7 +463,7 @@ BEGIN
     INSERT INTO rotation_acks (rotation_id, user_id, delivered_at)
     VALUES (v_rotation_id, v_crew_b_id, now());
     v_ok := true;
-  EXCEPTION WHEN others THEN v_ok := false;
+  EXCEPTION WHEN insufficient_privilege THEN v_ok := false;
   END;
   IF v_ok THEN
     RAISE EXCEPTION 'X-03 FIXTURE FAILED: crew B acked crew A''s rotation — ownership check is broken';
