@@ -321,4 +321,28 @@ describe('trimProjectionsAgainstConfirmed', () => {
 		expect(result[0].end_date).toBe('2026-01-28');
 		expect(result[0].rotation_type).toBe('onboard');
 	});
+
+	describe('overlaps of one day', () => {
+		const trim = (from: string, to: string, projection = ['2026-01-10', '2026-01-20']) =>
+			trimProjectionsAgainstConfirmed(
+				[makeProjection(projection[0], projection[1], 'onboard', 'crew_a')],
+				[makeConfirmed(from, to, 'onboard', 'crew_a')]
+			).map((p) => [p.start_date, p.end_date]);
+
+		it('drops only the first day when confirmed ends on it', () => {
+			expect(trim('2026-01-05', '2026-01-10')).toEqual([['2026-01-11', '2026-01-20']]);
+		});
+
+		it('drops only the last day when confirmed starts on it', () => {
+			expect(trim('2026-01-20', '2026-01-25')).toEqual([['2026-01-10', '2026-01-19']]);
+		});
+
+		it.each(['2026-01-09', '2026-01-21'])('keeps every day when confirmed is next to it (%s)', (day) => {
+			expect(trim(day, day)).toEqual([['2026-01-10', '2026-01-20']]);
+		});
+
+		it('drops a one-day projection on a confirmed day', () => {
+			expect(trim('2026-01-10', '2026-01-10', ['2026-01-10', '2026-01-10'])).toEqual([]);
+		});
+	});
 });
