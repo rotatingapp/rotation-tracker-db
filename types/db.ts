@@ -444,10 +444,12 @@ export type Database = {
           actor_id: string
           actor_role: string
           after_data: Json | null
+          batch_id: string | null
           before_data: Json | null
           created_at: string | null
           id: string
           rotation_id: string
+          seq: number
           user_id: string
         }
         Insert: {
@@ -455,10 +457,12 @@ export type Database = {
           actor_id: string
           actor_role: string
           after_data?: Json | null
+          batch_id?: string | null
           before_data?: Json | null
           created_at?: string | null
           id?: string
           rotation_id: string
+          seq?: never
           user_id: string
         }
         Update: {
@@ -466,10 +470,12 @@ export type Database = {
           actor_id?: string
           actor_role?: string
           after_data?: Json | null
+          batch_id?: string | null
           before_data?: Json | null
           created_at?: string | null
           id?: string
           rotation_id?: string
+          seq?: never
           user_id?: string
         }
         Relationships: []
@@ -657,6 +663,14 @@ export type Database = {
         }
         Returns: string
       }
+      manager_apply_rotation_batch: {
+        Args: {
+          p_creates: Json
+          p_delete_ids?: string[]
+          p_requires_ack?: boolean
+        }
+        Returns: Json
+      }
       manager_bulk_create_rotations: {
         Args: { p_requires_ack?: boolean; p_rotations: Json; p_user_id: string }
         Returns: number
@@ -671,6 +685,10 @@ export type Database = {
       }
       manager_set_rotation_lock: {
         Args: { p_locked: boolean; p_rotation_id: string }
+        Returns: undefined
+      }
+      manager_undo_rotation_batch: {
+        Args: { p_batch_id: string }
         Returns: undefined
       }
       manager_upsert_rotation: {

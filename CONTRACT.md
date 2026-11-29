@@ -60,6 +60,26 @@ Related: `rotations.requires_ack BOOLEAN` (migration 020) — set only through
 
 ---
 
+## Batch saves and Undo (migration 021) — management only
+
+Paint, Auto-fill and `/year` save through `manager_apply_rotation_batch`. It applies a
+save's creates and deletes, for one or more members, in one transaction. Their
+`rotation_audit` rows share a `batch_id`. `manager_undo_rotation_batch` takes only that
+ID and reverses the whole save, or refuses and changes nothing (X-04 replay fixture).
+
+- **Never work out what a save created by comparing reads.** That once let Undo delete
+  existing schedules.
+- **Undo depends on `rotation_audit`.** It restores rows from `before_data` and uses `seq`
+  for the order of writes. Don't edit or trim the log, or turn off `trg_rotation_audit`,
+  without changing Undo.
+- **New `rotations` columns:** rows deleted before a `NOT NULL` column is added can't be
+  restored, so Undo fails without changing anything.
+- **Crew app:** a restored rotation has its original `id` and a new `updated_at`.
+  Acknowledgements aren't restored because managers can't write them.
+- **SQLSTATE `RT409`:** the schedule has changed, so nothing was saved or undone.
+
+---
+
 ## Realtime publication (migration 019)
 
 The `supabase_realtime` publication is part of this contract: the crew app holds live

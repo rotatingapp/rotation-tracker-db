@@ -486,6 +486,331 @@ SELECT 'X03_OK';
 SQL
 
 # ---------------------------------------------------------------------------
+# X-04 Fixture: a save and its Undo are each all-or-nothing, and Undo only
+# reverses that save
+#
+# Undo used to delete whatever IDs the app believed were new, which could be a
+# member's whole schedule. Every step commits separately, as separate requests
+# would. After each refusal, the schedule must be exactly as it was.
+# ---------------------------------------------------------------------------
+echo "==> Running X-04 fixture (atomic rotation saves and Undo)..."
+
+run_fixture "X-04" X04_OK "saves and Undo are atomic, and Undo only reverses its own save" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x04 (k TEXT PRIMARY KEY, v TEXT);
+
+-- Short names: m1/m2 manage the crew, out manages another org, a/b are paired crew
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x04-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.snap() RETURNS JSONB LANGUAGE sql AS $$
+  SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY r.id), '[]') FROM public.rotations r
+  WHERE r.user_id IN (pg_temp.id('a'), pg_temp.id('b'), pg_temp.id('c'))
+$$;
+
+-- Run one statement as a signed-in user, then switch back
+CREATE FUNCTION pg_temp.run_as(p_who TEXT, p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE v TEXT;
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p_who))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+  EXECUTE p_sql INTO v;
+  PERFORM set_config('role', 'postgres', true);
+  RETURN v;
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION 'X-04 FIXTURE FAILED: %', p_label; END IF;
+END $$;
+
+-- The call must fail with this SQLSTATE and message, and change nothing
+CREATE FUNCTION pg_temp.refused(p_label TEXT, p_who TEXT, p_sql TEXT, p_state TEXT, p_message TEXT)
+RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE
+  v_before JSONB := pg_temp.snap();
+  v_state TEXT; v_message TEXT;
+BEGIN
+  BEGIN
+    PERFORM pg_temp.run_as(p_who, p_sql);
+  EXCEPTION WHEN OTHERS THEN v_state := SQLSTATE; v_message := SQLERRM;
+  END;
+  IF v_state IS NULL THEN RAISE EXCEPTION 'X-04 FIXTURE FAILED: % was allowed', p_label; END IF;
+  IF v_state <> p_state OR v_message NOT ILIKE '%' || p_message || '%' THEN
+    RAISE EXCEPTION 'X-04 FIXTURE FAILED: % gave the wrong error: % %', p_label, v_state, v_message;
+  END IF;
+  PERFORM pg_temp.ok(p_label || ' changed the schedule', pg_temp.snap() = v_before);
+END $$;
+
+CREATE FUNCTION pg_temp.row_json(p_who TEXT, p_start DATE, p_end DATE, p_type TEXT) RETURNS JSONB
+LANGUAGE sql AS $$
+  SELECT jsonb_build_object('user_id', pg_temp.id(p_who), 'start_date', p_start, 'end_date', p_end,
+                            'rotation_type', p_type, 'crew_member', 'crew_a')
+$$;
+
+CREATE FUNCTION pg_temp.save_sql(p_creates JSONB, p_deletes UUID[] DEFAULT '{}', p_ack BOOLEAN DEFAULT false)
+RETURNS TEXT LANGUAGE sql AS $$
+  SELECT format('SELECT public.manager_apply_rotation_batch(%L::jsonb, %L::uuid[], %L::boolean)', p_creates, p_deletes, p_ack)
+$$;
+
+-- Save as m1 and remember the batch ID
+CREATE FUNCTION pg_temp.save(p_key TEXT, p_creates JSONB, p_deletes UUID[] DEFAULT '{}', p_ack BOOLEAN DEFAULT false)
+RETURNS JSONB LANGUAGE plpgsql AS $$
+DECLARE v JSONB := pg_temp.run_as('m1', pg_temp.save_sql(p_creates, p_deletes, p_ack))::jsonb;
+BEGIN
+  INSERT INTO x04 VALUES (p_key, v->>'batch_id');
+  RETURN v;
+END $$;
+
+CREATE FUNCTION pg_temp.undo_sql(p_key TEXT) RETURNS TEXT LANGUAGE sql AS $$
+  SELECT format('SELECT public.manager_undo_rotation_batch(%L::uuid)', (SELECT v FROM x04 WHERE k = p_key))
+$$;
+
+INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+SELECT pg_temp.id(n), 'x04-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+FROM unnest(ARRAY['m1','m2','out','a','b','c']) n;
+INSERT INTO organizations (id, name, created_by) VALUES
+  (pg_temp.id('org'), 'X04 Org', pg_temp.id('m1')), (pg_temp.id('org2'), 'X04 Other Org', pg_temp.id('out'));
+INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+  (pg_temp.id('org'), pg_temp.id('m1'), 'manager', now()),
+  (pg_temp.id('org'), pg_temp.id('m2'), 'manager', now()),
+  (pg_temp.id('org2'), pg_temp.id('out'), 'manager', now());
+INSERT INTO vessels (id, org_id, name) VALUES
+  (pg_temp.id('v'), pg_temp.id('org'), 'X04 Vessel'), (pg_temp.id('v2'), pg_temp.id('org2'), 'X04 Other Vessel');
+INSERT INTO crew_positions (id, vessel_id, title) VALUES
+  (pg_temp.id('pa'), pg_temp.id('v'), 'X04 A'), (pg_temp.id('pb'), pg_temp.id('v'), 'X04 B'),
+  (pg_temp.id('pc'), pg_temp.id('v2'), 'X04 C');
+UPDATE crew_positions SET rotation_pair_id = pg_temp.id('pb') WHERE id = pg_temp.id('pa');
+UPDATE crew_positions SET rotation_pair_id = pg_temp.id('pa') WHERE id = pg_temp.id('pb');
+INSERT INTO crew_assignments (position_id, user_id, start_date) VALUES
+  (pg_temp.id('pa'), pg_temp.id('a'), CURRENT_DATE - 10),
+  (pg_temp.id('pb'), pg_temp.id('b'), CURRENT_DATE - 10),
+  (pg_temp.id('pc'), pg_temp.id('c'), CURRENT_DATE - 10);
+
+-- The existing schedule. The audit trigger needs a signed-in actor.
+SELECT set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('a'))::text, true);
+INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, notes, location,
+                       timezone, created_via, locked, requires_ack, created_at, updated_at) VALUES
+  (pg_temp.id('r1'), pg_temp.id('a'), '2030-01-01', '2030-01-28', 'onboard', 'crew_b', 'Spare passport', 'Palma',
+   'Europe/Madrid', 'crew', false, true, '2029-01-01', '2029-01-02'),
+  (pg_temp.id('r2'), pg_temp.id('a'), '2030-03-01', '2030-03-28', 'onboard', 'crew_a', NULL, NULL,
+   'UTC', 'manager', true, false, '2029-01-01', '2029-01-01'),
+  (pg_temp.id('r3'), pg_temp.id('a'), '2030-03-20', '2030-04-10', 'off', 'crew_a', NULL, NULL,
+   'UTC', 'crew', false, false, '2029-01-01', '2029-01-01'),
+  (pg_temp.id('r4'), pg_temp.id('a'), '2030-05-01', '2030-05-10', 'onboard', 'crew_a', NULL, NULL,
+   'UTC', 'crew', false, false, '2029-01-01', '2029-01-01'),
+  (pg_temp.id('rb'), pg_temp.id('b'), '2030-01-10', '2030-01-12', 'onboard', 'crew_a', NULL, NULL,
+   'UTC', 'crew', false, false, '2029-01-01', '2029-01-01'),
+  (pg_temp.id('rc'), pg_temp.id('c'), '2030-01-01', '2030-01-28', 'onboard', 'crew_a', NULL, NULL,
+   'UTC', 'crew', false, false, '2029-01-01', '2029-01-01');
+INSERT INTO x04 VALUES ('start', pg_temp.snap()::text);
+COMMIT;
+
+-- ── Saves that must be refused and change nothing ───────────────────────────
+BEGIN;
+SELECT pg_temp.refused('a save by another org''s manager', 'out',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off'))), 'P0001', 'Not authorized');
+SELECT pg_temp.refused('a save by the crew member', 'a',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off'))), 'P0001', 'Not authorized');
+SELECT pg_temp.refused('a save that also deletes another org''s row', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off')), ARRAY[pg_temp.id('rc')]),
+  'P0001', 'Not authorized');
+SELECT pg_temp.refused('a save with one member from another org', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off'),
+                                     pg_temp.row_json('c', '2030-06-01', '2030-06-05', 'off'))), 'P0001', 'Not authorized');
+SELECT pg_temp.refused('a row with no member', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off') - 'user_id')),
+  'P0001', 'Not authorized');
+SELECT pg_temp.refused('deleting a locked row', 'm1',
+  pg_temp.save_sql('[]', ARRAY[pg_temp.id('r4'), pg_temp.id('r2')]), 'P0001', 'locked');
+SELECT pg_temp.refused('replacing a missing row', 'm1',
+  pg_temp.save_sql('[]', ARRAY[pg_temp.id('r4'), pg_temp.id('gone')]), 'RT409', 'schedule has changed');
+SELECT pg_temp.refused('a later row over a locked row', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off'),
+                                     pg_temp.row_json('a', '2030-03-02', '2030-03-03', 'off')), ARRAY[pg_temp.id('r4')]),
+  'P0001', 'overlaps locked');
+SELECT pg_temp.refused('both partners onboard in one plan', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'onboard'),
+                                     pg_temp.row_json('b', '2030-06-05', '2030-06-09', 'onboard'))), 'P0001', 'Partner-pair overlap');
+SELECT pg_temp.refused('dates the wrong way round', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-05', '2030-06-01', 'off'))), 'P0001', 'Invalid date range');
+SELECT pg_temp.refused('an empty save', 'm1', pg_temp.save_sql('[]'), 'P0001', 'Nothing to save');
+COMMIT;
+
+-- ── A save for both members that also replaces a row ────────────────────────
+BEGIN;
+DO $$
+DECLARE
+  v JSONB := pg_temp.save('s1', jsonb_build_array(
+    pg_temp.row_json('a', '2030-01-01', '2030-01-05', 'travel') || '{"notes":"n","location":"l"}',
+    pg_temp.row_json('b', '2030-07-01', '2030-07-05', 'onboard')), ARRAY[pg_temp.id('r1'), pg_temp.id('r1')], true);
+BEGIN
+  PERFORM pg_temp.ok('the result counts', (v->>'created')::int = 2 AND (v->>'deleted')::int = 1);
+  PERFORM pg_temp.ok('the replaced row is gone', NOT EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id('r1')));
+  PERFORM pg_temp.ok('the new rows', (SELECT count(*) = 2 AND bool_and(created_via = 'manager' AND requires_ack AND NOT locked)
+    FROM rotations r JOIN rotation_audit au ON au.rotation_id = r.id AND au.batch_id = (v->>'batch_id')::uuid));
+  PERFORM pg_temp.ok('notes and location are saved', EXISTS (SELECT 1 FROM rotations
+    WHERE user_id = pg_temp.id('a') AND start_date = '2030-01-01' AND notes = 'n' AND location = 'l'));
+  PERFORM pg_temp.ok('three audit rows are in the batch',
+    (SELECT count(*) = 3 FROM rotation_audit WHERE batch_id = (v->>'batch_id')::uuid AND actor_id = pg_temp.id('m1')));
+  -- A later write in the same transaction must not join the batch
+  PERFORM pg_temp.run_as('m1', format('SELECT public.manager_set_rotation_lock(%L, true)', pg_temp.id('r4')));
+  PERFORM pg_temp.run_as('m1', format('SELECT public.manager_set_rotation_lock(%L, false)', pg_temp.id('r4')));
+  PERFORM pg_temp.ok('later writes are outside the batch',
+    (SELECT count(*) = 3 FROM rotation_audit WHERE batch_id = (v->>'batch_id')::uuid));
+END $$;
+COMMIT;
+
+-- Someone else adds a row between the save and the Undo
+BEGIN;
+SELECT set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('a'))::text, true);
+INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member)
+VALUES (pg_temp.id('theirs'), pg_temp.id('a'), '2030-09-01', '2030-09-07', 'off', 'crew_a');
+COMMIT;
+
+BEGIN;
+SELECT pg_temp.refused('Undo by another manager', 'm2', pg_temp.undo_sql('s1'), 'RT409', 'can''t be undone');
+SELECT pg_temp.refused('Undo by another org''s manager', 'out', pg_temp.undo_sql('s1'), 'RT409', 'can''t be undone');
+SELECT pg_temp.refused('Undo by the crew member', 'a', pg_temp.undo_sql('s1'), 'RT409', 'can''t be undone');
+SELECT pg_temp.refused('Undo of an unknown batch', 'm1',
+  'SELECT public.manager_undo_rotation_batch(gen_random_uuid())', 'RT409', 'can''t be undone');
+SELECT pg_temp.refused('Undo with no batch', 'm1',
+  'SELECT public.manager_undo_rotation_batch(NULL)', 'RT409', 'can''t be undone');
+-- They made the save, but no longer manage one of the members
+UPDATE crew_assignments SET end_date = CURRENT_DATE - 1 WHERE user_id = pg_temp.id('b');
+SELECT pg_temp.refused('Undo after one member has left', 'm1', pg_temp.undo_sql('s1'), 'P0001', 'Not authorized');
+UPDATE crew_assignments SET end_date = NULL WHERE user_id = pg_temp.id('b');
+COMMIT;
+
+BEGIN;
+DO $$
+DECLARE
+  -- Only updated_at may differ, so crew devices pick up the restored row
+  v_strip CONSTANT TEXT := 'updated_at';
+BEGIN
+  -- r1 already overlapped the partner's onboard row, so that must not block Undo
+  PERFORM pg_temp.run_as('m1', pg_temp.undo_sql('s1'));
+  PERFORM pg_temp.ok('Undo restores every original exactly and keeps the row added since',
+    (SELECT jsonb_agg(e - v_strip ORDER BY e->>'id') FROM jsonb_array_elements(pg_temp.snap()) e WHERE e->>'id' <> pg_temp.id('theirs')::text)
+    = (SELECT jsonb_agg(e - v_strip ORDER BY e->>'id') FROM jsonb_array_elements((SELECT v::jsonb FROM x04 WHERE k = 'start')) e)
+    AND EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id('theirs')));
+  PERFORM pg_temp.ok('the restored row looks updated',
+    (SELECT updated_at = now() FROM rotations WHERE id = pg_temp.id('r1')));
+END $$;
+COMMIT;
+
+BEGIN;
+SELECT pg_temp.refused('a second Undo', 'm1', pg_temp.undo_sql('s1'), 'RT409', 'can''t be undone');
+COMMIT;
+
+-- ── A save that only deletes: Undo must not bring the row back twice ────────
+BEGIN;
+SELECT pg_temp.save('erase', '[]', ARRAY[pg_temp.id('r4')]);
+COMMIT;
+BEGIN;
+SELECT pg_temp.run_as('m1', pg_temp.undo_sql('erase'));
+SELECT pg_temp.ok('an erased row comes back', EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id('r4')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.refused('a second Undo of an erase', 'm1', pg_temp.undo_sql('erase'), 'RT409', 'can''t be undone');
+COMMIT;
+BEGIN;
+SELECT pg_temp.run_as('m1', format('SELECT public.manager_delete_rotation(%L)', pg_temp.id('r4')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.refused('an old Undo after the row was deleted again', 'm1', pg_temp.undo_sql('erase'), 'RT409', 'can''t be undone');
+COMMIT;
+
+-- ── Rows changed since the save ─────────────────────────────────────────────
+BEGIN;
+SELECT pg_temp.save('edited', jsonb_build_array(
+  pg_temp.row_json('a', '2030-10-01', '2030-10-05', 'off'), pg_temp.row_json('a', '2030-10-06', '2030-10-09', 'off')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.run_as('m1', format('SELECT public.manager_set_rotation_lock(%L, true)',
+  (SELECT id FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = '2030-10-06')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.refused('Undo of a row locked since', 'm1', pg_temp.undo_sql('edited'), 'RT409', 'can''t be undone');
+COMMIT;
+BEGIN;
+SELECT pg_temp.run_as('m2', format('SELECT public.manager_set_rotation_lock(%L, false)',
+  (SELECT id FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = '2030-10-06')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.refused('Undo of a row someone changed, even though it''s unlocked', 'm1',
+  pg_temp.undo_sql('edited'), 'RT409', 'can''t be undone');
+COMMIT;
+
+BEGIN;
+SELECT pg_temp.save('removed', jsonb_build_array(
+  pg_temp.row_json('a', '2030-11-01', '2030-11-05', 'off'), pg_temp.row_json('a', '2030-11-06', '2030-11-09', 'off')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.run_as('m2', format('SELECT public.manager_delete_rotation(%L)',
+  (SELECT id FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = '2030-11-06')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.refused('Undo when a new row has been removed since', 'm1', pg_temp.undo_sql('removed'), 'RT409', 'can''t be undone');
+COMMIT;
+
+-- ── Something new is where the old row was ──────────────────────────────────
+-- r3 already overlapped the locked r2, so that alone must not block Undo
+BEGIN;
+SELECT pg_temp.save('gap', '[]', ARRAY[pg_temp.id('r3')]);
+COMMIT;
+BEGIN;
+SELECT pg_temp.run_as('m1', pg_temp.undo_sql('gap'));
+SELECT pg_temp.ok('an existing locked overlap doesn''t block Undo', EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id('r3')));
+COMMIT;
+
+BEGIN;
+SELECT pg_temp.save('gap2', '[]', ARRAY[pg_temp.id('r3')]);
+COMMIT;
+BEGIN;
+SELECT pg_temp.save('newlock', jsonb_build_array(pg_temp.row_json('a', '2030-04-05', '2030-04-06', 'off')));
+SELECT pg_temp.run_as('m1', format('SELECT public.manager_set_rotation_lock(%L, true)',
+  (SELECT id FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = '2030-04-05')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.refused('Undo over a row locked since', 'm1', pg_temp.undo_sql('gap2'), 'RT409', 'can''t be undone');
+COMMIT;
+
+BEGIN;
+SELECT pg_temp.save('gap3', '[]', ARRAY[pg_temp.id('r1')]);
+COMMIT;
+BEGIN;
+SELECT pg_temp.save('partner', jsonb_build_array(pg_temp.row_json('b', '2030-01-20', '2030-01-22', 'onboard')));
+COMMIT;
+BEGIN;
+SELECT pg_temp.refused('Undo when the partner has gone onboard since', 'm1', pg_temp.undo_sql('gap3'), 'RT409', 'can''t be undone');
+COMMIT;
+
+-- ── Grants, then cleanup ────────────────────────────────────────────────────
+BEGIN;
+SELECT pg_temp.ok('only signed-in users and the service role can call ' || f,
+  NOT has_function_privilege('anon', f, 'EXECUTE') AND has_function_privilege('authenticated', f, 'EXECUTE')
+  AND has_function_privilege('service_role', f, 'EXECUTE'))
+FROM unnest(ARRAY['public.manager_apply_rotation_batch(jsonb,uuid[],boolean)',
+                  'public.manager_undo_rotation_batch(uuid)']) f;
+SELECT pg_temp.ok('signed-in users still can''t call the audit trigger function',
+  NOT has_function_privilege('authenticated', 'public.audit_rotation_write()', 'EXECUTE'));
+
+SELECT set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('m1'))::text, true);
+DELETE FROM rotations WHERE user_id IN (pg_temp.id('a'), pg_temp.id('b'), pg_temp.id('c'));
+DELETE FROM rotation_audit WHERE user_id IN (pg_temp.id('a'), pg_temp.id('b'), pg_temp.id('c'));
+DELETE FROM crew_assignments WHERE user_id IN (pg_temp.id('a'), pg_temp.id('b'), pg_temp.id('c'));
+UPDATE crew_positions SET rotation_pair_id = NULL WHERE vessel_id = pg_temp.id('v');
+DELETE FROM crew_positions WHERE vessel_id IN (pg_temp.id('v'), pg_temp.id('v2'));
+DELETE FROM vessels WHERE id IN (pg_temp.id('v'), pg_temp.id('v2'));
+DELETE FROM org_memberships WHERE org_id IN (pg_temp.id('org'), pg_temp.id('org2'));
+DELETE FROM organizations WHERE id IN (pg_temp.id('org'), pg_temp.id('org2'));
+DELETE FROM auth.users WHERE id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m1','m2','out','a','b','c']) n);
+COMMIT;
+SELECT 'X04_OK';
+SQL
+
+# ---------------------------------------------------------------------------
 # SEC-01 Assertion: No SECURITY DEFINER function may be anon-executable
 #
 # Guards against the regression class where CREATE OR REPLACE FUNCTION in a
@@ -526,4 +851,4 @@ else
 fi
 
 echo ""
-echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01, X-02, X-03 and SEC-01 checks passed."
+echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01, X-02, X-03, X-04 and SEC-01 checks passed."
