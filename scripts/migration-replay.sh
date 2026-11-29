@@ -623,6 +623,8 @@ INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_me
   (pg_temp.id('m2'), pg_temp.id('a'), '2031-01-11', '2031-01-20', 'travel', 'crew_b', 'n2', 'l2',
    'UTC', 'manager', false, true, '2029-01-02', '2029-01-01'),
   (pg_temp.id('m3'), pg_temp.id('a'), '2031-01-21', '2031-01-30', 'off', 'crew_a', NULL, NULL,
+   'UTC', 'crew', false, false, '2029-01-03', '2029-01-01'),
+  (pg_temp.id('m4'), pg_temp.id('a'), '2031-01-31', '2031-02-09', 'off', 'crew_a', NULL, NULL,
    'UTC', 'crew', false, false, '2029-01-03', '2029-01-01');
 UPDATE rotations SET is_projected = true WHERE id = pg_temp.id('m1');
 INSERT INTO x04 VALUES ('start', pg_temp.snap()::text);
@@ -657,6 +659,12 @@ SELECT pg_temp.refused('both partners onboard in one plan', 'm1',
 SELECT pg_temp.refused('dates the wrong way round', 'm1',
   pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-05', '2030-06-01', 'off'))), 'P0001', 'Invalid date range');
 SELECT pg_temp.refused('an empty save', 'm1', pg_temp.save_sql('[]'), 'P0001', 'Nothing to save');
+SELECT pg_temp.refused('an unknown rotation type', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'holiday'))), '23514', 'check constraint');
+SELECT pg_temp.refused('an unknown crew slot', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off') || '{"crew_member":"crew_c"}')), '23514', 'check constraint');
+SELECT pg_temp.refused('an impossible date', 'm1',
+  pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off') || '{"start_date":"2030-02-30"}')), '22008', 'out of range');
 SELECT pg_temp.refused('an empty id in the delete list', 'm1',
   pg_temp.save_sql(jsonb_build_array(pg_temp.row_json('a', '2030-06-01', '2030-06-05', 'off')), ARRAY[NULL::uuid]),
   'RT409', 'schedule has changed');
@@ -775,13 +783,19 @@ COMMIT;
 
 -- ── Saves that remove several rows, or only one member's rows ───────────────
 BEGIN;
-SELECT pg_temp.save('many', jsonb_build_array(pg_temp.row_json('a', '2031-01-01', '2031-01-30', 'handover')),
-  ARRAY[pg_temp.id('m3'), pg_temp.id('m1'), pg_temp.id('m2')]);
+SELECT pg_temp.save('many', jsonb_build_array(pg_temp.row_json('a', '2031-01-01', '2031-02-09', 'handover')),
+  ARRAY[pg_temp.id('m3'), pg_temp.id('m1'), pg_temp.id('m4'), pg_temp.id('m2')]);
 COMMIT;
 BEGIN;
 SELECT pg_temp.run_as('m1', pg_temp.undo_sql('many'));
-SELECT pg_temp.ok('Undo restores all three rows exactly',
+SELECT pg_temp.ok('Undo restores all four rows exactly',
   pg_temp.content(pg_temp.snap()) = pg_temp.content((SELECT v::jsonb FROM x04 WHERE k = 'start')));
+-- Paint removes the oldest label, and crew's Clear Last removes rows created together
+SELECT pg_temp.ok('restored rows look new but keep their order and groups',
+  (SELECT array_agg(created_at - now() ORDER BY start_date) =
+            ARRAY[interval '0', interval '1 ms', interval '2 ms', interval '2 ms']
+          AND bool_and(updated_at = now())
+     FROM rotations WHERE id IN (pg_temp.id('m1'), pg_temp.id('m2'), pg_temp.id('m3'), pg_temp.id('m4'))));
 COMMIT;
 
 BEGIN;
@@ -798,6 +812,19 @@ COMMIT;
 BEGIN;
 SELECT pg_temp.save('pair', '[]', ARRAY[pg_temp.id('r1'), pg_temp.id('rb')]);
 COMMIT;
+-- Real clashes still block it (both rolled back)
+BEGIN;
+SELECT pg_temp.save('pairnew', jsonb_build_array(pg_temp.row_json('b', '2030-01-20', '2030-01-22', 'onboard')));
+SELECT pg_temp.refused('Undo of both rows when the partner has gone onboard since', 'm1',
+  pg_temp.undo_sql('pair'), 'RT409', 'onboard days');
+ROLLBACK;
+BEGIN;
+SELECT pg_temp.save('pairlock', jsonb_build_array(pg_temp.row_json('a', '2030-01-20', '2030-01-22', 'off')));
+SELECT pg_temp.run_as('m1', format('SELECT public.manager_set_rotation_lock(%L, true)',
+  (SELECT id FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = '2030-01-20')));
+SELECT pg_temp.refused('Undo of both rows over a row locked since', 'm1',
+  pg_temp.undo_sql('pair'), 'RT409', 'locked rotation');
+ROLLBACK;
 BEGIN;
 SELECT pg_temp.run_as('m1', pg_temp.undo_sql('pair'));
 SELECT pg_temp.ok('Undo restores both partners'' overlapping rows',

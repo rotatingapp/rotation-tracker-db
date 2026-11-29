@@ -13,7 +13,8 @@
 --
 -- Undo never uses row contents or rotation ids from the caller. Deleted rows
 -- come back from rotation_audit.before_data, keeping their ids and details.
--- Only created_at and updated_at change: both are set to the time of the Undo.
+-- Only their times change. updated_at becomes the time of the Undo, and so does
+-- created_at, plus a few milliseconds to keep rows restored together in order.
 -- Acknowledgements can't be restored because managers must never be able to
 -- write them (see 020), so the member has to acknowledge the row again.
 --
@@ -248,6 +249,7 @@ DECLARE
   v_deleted_ids      UUID[];
   v_user_id          UUID;
   v_before           JSONB;
+  v_order            BIGINT;
   v_old              rotations%ROWTYPE;
   v_rotation_pair_id UUID;
 BEGIN
@@ -307,8 +309,11 @@ BEGIN
 
   DELETE FROM rotations WHERE id = ANY(v_created_ids);
 
-  FOR v_before IN
-    SELECT before_data FROM rotation_audit
+  -- v_order is 0 for the oldest rows. Rows created together share a number.
+  FOR v_before, v_order IN
+    SELECT before_data,
+           dense_rank() OVER (ORDER BY (before_data->>'created_at')::timestamptz) - 1
+      FROM rotation_audit
      WHERE batch_id = p_batch_id AND actor_id = (SELECT auth.uid()) AND action = 'DELETE'
      ORDER BY rotation_id
   LOOP
@@ -358,7 +363,10 @@ BEGIN
 
     -- Crew devices skip rows not updated since their own copy, and rows created
     -- before they last cleared their schedule. Set both so they show this row.
-    v_old.created_at := now();
+    -- The apps also use created_at to find the oldest label on a day and rows
+    -- created together, so keep the order and groups of the restored rows. They
+    -- still count as newer than every row this Undo didn't restore.
+    v_old.created_at := now() + v_order * interval '1 millisecond';
     v_old.updated_at := now();
     INSERT INTO rotations SELECT v_old.*;
   END LOOP;

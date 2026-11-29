@@ -72,11 +72,18 @@ ID and reverses the whole save, or refuses and changes nothing (X-04 replay fixt
 - **Undo depends on `rotation_audit`.** It restores rows from `before_data` and uses `seq`
   for the order of writes. Don't edit or trim the log, or turn off `trg_rotation_audit`,
   without changing Undo.
-- **New `rotations` columns:** rows deleted before a `NOT NULL` column is added can't be
-  restored, so Undo fails without changing anything.
-- **Crew app:** a restored rotation keeps its original `id`, but `created_at` and
-  `updated_at` are set to the time of the Undo. Crew devices skip rows created before they
-  last cleared their schedule, so an old `created_at` could leave it hidden.
+- **Changing `rotations` columns:** Undo restores every column from the saved copy of the
+  row. A column added since then comes back as `NULL`, even if it has a default. If it's
+  `NOT NULL`, Undo fails without changing anything. If a column has been renamed or removed,
+  its saved value is lost. Update Undo in the same migration.
+- **Crew app:** a restored rotation keeps its original `id`, but `updated_at` becomes the
+  time of the Undo. So does `created_at`, plus a few milliseconds where needed to keep rows
+  restored together in order. Crew devices skip rows created before they last cleared their
+  schedule, so an old `created_at` could leave a row hidden.
+- **Restored rows count as newer than rows Undo didn't restore.** Both apps remove the
+  oldest label when a third is painted on a day, so after an Undo they may remove a
+  different one. If a restored row is a projection, crew's Clear Last treats it as one of
+  the latest.
 - **Acknowledgements** aren't restored because managers can't write them. A crew dashboard
   that's already open may not ask for one again until it's reopened.
 - **Later changes:** any later write to one of the save's rotations blocks Undo, even if
@@ -115,7 +122,7 @@ These columns exist on the tables above but are **not consumed cross-app**. They
 
 | Table | Safe Columns | Reason |
 |-------|-------------|--------|
-| `rotations` | `partnership_id, share_link_id, timezone` | Not returned by `get_vessel_rotations` or used by name in manager RPCs. Undo (021) restores whole rows, so read that section before changing any `rotations` column |
+| `rotations` | `timezone` | Not returned by `get_vessel_rotations` or used by name in manager RPCs. Undo (021) restores whole rows, so read that section before changing any `rotations` column |
 | `profiles` | `default_timezone, settings, created_at, updated_at` | Not in any lookup RPC return types |
 
 ### On management-owned tables (crew app does not read these)
@@ -155,7 +162,7 @@ Before removing or renaming any column listed in the "Columns Read" sections abo
 3. Update this document to reflect the new column list
 4. Tag a new version of `rotation-tracker-db` after the coordinated change
 
-Adding new columns to tables listed above does **not** require coordination — new columns with defaults are backward-compatible.
+Adding new columns to tables listed above does **not** require coordination — new columns with defaults are backward-compatible. The exception is `rotations`: Undo needs updating too (see "Batch saves and Undo").
 
 ---
 
