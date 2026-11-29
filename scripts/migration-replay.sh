@@ -2,7 +2,9 @@
 # migration-replay.sh
 #
 # Applies all migrations to a local Supabase instance and runs fixture
-# assertions for critical pitfalls P-02 and P-04, plus the SEC-01 grant check.
+# assertions P-02, P-04 and X-01 to X-04, plus the SEC-01 grant check. Once the
+# migrations apply, every check runs even if one fails. Any failure still makes
+# the script exit with an error.
 #
 # Prerequisites:
 #   - supabase start has already been run (local Supabase Docker stack is up)
@@ -59,7 +61,7 @@ fi
 # psql carries on after a failed DO block and still prints the marker, so every
 # fixture used to report PASSED even when its assertion failed.
 # ---------------------------------------------------------------------------
-run_fixture() {
+check_fixture() {
   local name="$1" marker="$2" description="$3" output status=0
   output=$(psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 --tuples-only --no-align 2>&1) || status=$?
   if [[ "$status" -eq 0 ]] && grep -qx "$marker" <<<"$output"; then
@@ -71,9 +73,16 @@ run_fixture() {
   return 1
 }
 
+# Keep going after a failure, so a known one can't hide the checks after it.
+# The script still fails at the end.
+FAILED=()
+run_fixture() {
+  check_fixture "$@" || FAILED+=("$1")
+}
+
 # Self-test: a failing assertion must fail the fixture, or no result below means anything
 echo "==> Checking that a failing fixture is reported..."
-if SELFTEST=$(run_fixture "SELFTEST" SELFTEST_OK "must not pass" <<'SQL'
+if SELFTEST=$(check_fixture "SELFTEST" SELFTEST_OK "must not pass" <<'SQL'
 DO $$ BEGIN RAISE EXCEPTION 'SELFTEST'; END $$;
 SELECT 'SELFTEST_OK';
 SQL
@@ -964,13 +973,19 @@ WHERE n.nspname = 'public'
     OR (pr.grantee = 'anon' AND p.proname NOT IN ('get_partner_id', 'is_manager_of_user'))
   );
 SQL
-)
+) || SEC01_RESULT="psql failed: $SEC01_RESULT"
 
-if echo "$SEC01_RESULT" | grep -q 'SEC01_OK'; then
+if [[ "$SEC01_RESULT" == "SEC01_OK" ]]; then
   echo "==> SEC-01 assertion: PASSED (no unexpected PUBLIC/anon EXECUTE on SECURITY DEFINER functions)"
 else
   echo "==> SEC-01 assertion: FAILED"
   echo "$SEC01_RESULT"
+  FAILED+=("SEC-01")
+fi
+
+if [[ ${#FAILED[@]} -gt 0 ]]; then
+  echo ""
+  echo "==> migration-replay.sh FAILED: ${FAILED[*]} (every check was run)"
   exit 1
 fi
 
