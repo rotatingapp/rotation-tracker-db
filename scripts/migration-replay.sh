@@ -53,6 +53,42 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# run_fixture NAME MARKER DESCRIPTION < SQL
+#
+# Passes only if psql succeeds AND prints the marker. Without ON_ERROR_STOP,
+# psql carries on after a failed DO block and still prints the marker, so every
+# fixture used to report PASSED even when its assertion failed.
+# ---------------------------------------------------------------------------
+run_fixture() {
+  local name="$1" marker="$2" description="$3" output status=0
+  output=$(psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 --tuples-only --no-align 2>&1) || status=$?
+  if [[ "$status" -eq 0 ]] && grep -qx "$marker" <<<"$output"; then
+    echo "==> $name fixture: PASSED ($description)"
+    return 0
+  fi
+  echo "==> $name fixture: FAILED (psql exit $status)"
+  echo "$output"
+  return 1
+}
+
+# Self-test: a failing assertion must fail the fixture, or no result below means anything
+echo "==> Checking that a failing fixture is reported..."
+if SELFTEST=$(run_fixture "SELFTEST" SELFTEST_OK "must not pass" <<'SQL'
+DO $$ BEGIN RAISE EXCEPTION 'SELFTEST'; END $$;
+SELECT 'SELFTEST_OK';
+SQL
+); then
+  echo "ERROR: a fixture that raised an exception was reported as passed."
+  exit 1
+fi
+# A failed connection would also fail the fixture, so check it was the exception
+if ! grep -q 'ERROR:.*SELFTEST' <<<"$SELFTEST" || grep -qx 'SELFTEST_OK' <<<"$SELFTEST"; then
+  echo "ERROR: the fixture self-test didn't fail as expected:"
+  echo "$SELFTEST"
+  exit 1
+fi
+
+# ---------------------------------------------------------------------------
 # P-02 Fixture: Ended crew_assignment must NOT grant manager access
 #
 # Setup: Create test users, org, vessel, position, assignment with
@@ -63,7 +99,7 @@ fi
 # ---------------------------------------------------------------------------
 echo "==> Running P-02 fixture (ended assignment must not grant manager access)..."
 
-P02_RESULT=$(psql "$LOCAL_DB_URL" --tuples-only --no-align <<'SQL'
+run_fixture "P-02" P02_OK "ended assignment correctly returns false" <<'SQL'
 DO $$
 DECLARE
   v_manager_id   UUID := gen_random_uuid();
@@ -126,15 +162,6 @@ BEGIN
 END $$;
 SELECT 'P02_OK';
 SQL
-)
-
-if echo "$P02_RESULT" | grep -q 'P02_OK'; then
-  echo "==> P-02 fixture: PASSED (ended assignment correctly returns false)"
-else
-  echo "==> P-02 fixture: FAILED"
-  echo "$P02_RESULT"
-  exit 1
-fi
 
 # ---------------------------------------------------------------------------
 # P-04 Fixture: Manager INSERT with own user_id must be rejected by RLS
@@ -147,7 +174,7 @@ fi
 # ---------------------------------------------------------------------------
 echo "==> Running P-04 fixture (manager self-write must be rejected)..."
 
-P04_RESULT=$(psql "$LOCAL_DB_URL" --tuples-only --no-align <<'SQL'
+run_fixture "P-04" P04_OK "manager self-write correctly blocked" <<'SQL'
 DO $$
 DECLARE
   v_manager_id  UUID := gen_random_uuid();
@@ -228,15 +255,6 @@ BEGIN
 END $$;
 SELECT 'P04_OK';
 SQL
-)
-
-if echo "$P04_RESULT" | grep -q 'P04_OK'; then
-  echo "==> P-04 fixture: PASSED (manager self-write correctly blocked)"
-else
-  echo "==> P-04 fixture: FAILED"
-  echo "$P04_RESULT"
-  exit 1
-fi
 
 # ---------------------------------------------------------------------------
 # X-01 Fixture: Crew member must be able to READ a manager-authored rotation
@@ -248,7 +266,7 @@ fi
 # ---------------------------------------------------------------------------
 echo "==> Running X-01 fixture (crew can read manager-authored rotation)..."
 
-X01_RESULT=$(psql "$LOCAL_DB_URL" --tuples-only --no-align <<'SQL'
+run_fixture "X-01" X01_OK "crew reads manager-authored rotation" <<'SQL'
 DO $$
 DECLARE
   v_manager_id  UUID := gen_random_uuid();
@@ -304,15 +322,6 @@ BEGIN
 END $$;
 SELECT 'X01_OK';
 SQL
-)
-
-if echo "$X01_RESULT" | grep -q 'X01_OK'; then
-  echo "==> X-01 fixture: PASSED (crew reads manager-authored rotation)"
-else
-  echo "==> X-01 fixture: FAILED"
-  echo "$X01_RESULT"
-  exit 1
-fi
 
 # ---------------------------------------------------------------------------
 # X-02 Fixture: Crew-role member must NOT be able to write org tables
@@ -323,7 +332,7 @@ fi
 # ---------------------------------------------------------------------------
 echo "==> Running X-02 fixture (crew member cannot write org_events)..."
 
-X02_RESULT=$(psql "$LOCAL_DB_URL" --tuples-only --no-align <<'SQL'
+run_fixture "X-02" X02_OK "crew blocked from writing org_events" <<'SQL'
 DO $$
 DECLARE
   v_manager_id UUID := gen_random_uuid();
@@ -372,15 +381,6 @@ BEGIN
 END $$;
 SELECT 'X02_OK';
 SQL
-)
-
-if echo "$X02_RESULT" | grep -q 'X02_OK'; then
-  echo "==> X-02 fixture: PASSED (crew blocked from writing org_events)"
-else
-  echo "==> X-02 fixture: FAILED"
-  echo "$X02_RESULT"
-  exit 1
-fi
 
 # ---------------------------------------------------------------------------
 # X-03 Fixture: Ack integrity — only the member can record their own acks
@@ -391,7 +391,7 @@ fi
 # ---------------------------------------------------------------------------
 echo "==> Running X-03 fixture (ack integrity: member-only writes)..."
 
-X03_RESULT=$(psql "$LOCAL_DB_URL" --tuples-only --no-align <<'SQL'
+run_fixture "X-03" X03_OK "ack writes are member-only" <<'SQL'
 DO $$
 DECLARE
   v_manager_id  UUID := gen_random_uuid();
@@ -486,15 +486,6 @@ BEGIN
 END $$;
 SELECT 'X03_OK';
 SQL
-)
-
-if echo "$X03_RESULT" | grep -q 'X03_OK'; then
-  echo "==> X-03 fixture: PASSED (ack writes are member-only)"
-else
-  echo "==> X-03 fixture: FAILED"
-  echo "$X03_RESULT"
-  exit 1
-fi
 
 # ---------------------------------------------------------------------------
 # SEC-01 Assertion: No SECURITY DEFINER function may be anon-executable
