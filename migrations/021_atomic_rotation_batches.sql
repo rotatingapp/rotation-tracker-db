@@ -23,6 +23,11 @@
 --
 -- SQLSTATE RT409 means the schedule has changed, so nothing was saved or undone.
 
+-- Run this file as one transaction. Every rotation save writes to rotation_audit, so a long
+-- wait for its lock would block saves in both apps. If it times out or deadlocks, nothing has
+-- changed: check that, then run it again.
+SET LOCAL lock_timeout = '800ms';
+
 -- ── 1. Batch id and write order on the audit log ────────────────────────────
 -- batch_id is NULL for every write that isn't part of a batch, including all
 -- existing rows, so none of those can be undone this way.
