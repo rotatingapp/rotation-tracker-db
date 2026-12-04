@@ -534,6 +534,24 @@ export type Database = {
         }
         Relationships: []
       }
+      schengen_settings: {
+        Row: {
+          settings: Json
+          user_id: string
+          version: number
+        }
+        Insert: {
+          settings: Json
+          user_id: string
+          version?: number
+        }
+        Update: {
+          settings?: Json
+          user_id?: string
+          version?: number
+        }
+        Relationships: []
+      }
       share_links: {
         Row: {
           created_at: string | null

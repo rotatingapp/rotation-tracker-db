@@ -29,9 +29,9 @@ The crew app (`rotationtracker.app`) reads from these management-app-owned table
 
 | Table | Columns Read | Access Method | Consumer Purpose |
 |-------|-------------|---------------|-----------------|
-| `org_events` | `id, vessel_id, event_type, title, start_date, end_date, description, color, updated_at` | Direct SELECT (RLS: user is org member) | Calendar overlay, events list display, and TOAST-02 change detection (`updated_at` stamp comparison across syncs) |
+| `org_events` | `id, vessel_id, event_type, title, start_date, end_date, description, color, updated_at` | Direct SELECT (RLS: current role in an accepted organisation, 026) | Calendar overlay, events list display, and TOAST-02 change detection (`updated_at` stamp comparison across syncs) |
 | `org_memberships` | `id, org_id, user_id, role, accepted_at` | Direct SELECT (RLS: own membership) | Org context hydration — determines which org/vessel the crew member belongs to |
-| `crew_assignments` | `id, position_id, user_id, start_date, end_date` | Direct SELECT (RLS: own assignment) | Active assignment detection — determines which position the crew member is in |
+| `crew_assignments` | `id, position_id, user_id, start_date, end_date` | Direct SELECT (RLS: own role in an accepted organisation, 026) | Active assignment detection — determines which position the crew member is in |
 | `crew_positions` | `id, vessel_id, title, is_rotating, rotation_pair_id, sort_order` | Via `crew_assignments` JOIN | Position title display; `is_rotating` and `rotation_pair_id` determine partner pairing |
 | `vessels` | `id, org_id, name, vessel_type` | Via `org_memberships` JOIN | Vessel name display in crew UI |
 | `organizations` | `id, name` | Via `org_memberships` JOIN | Org name display; determines the crew member's organizational context |
@@ -94,6 +94,56 @@ ID and reverses the whole save, or refuses and changes nothing (X-04 replay fixt
 
 ---
 
+## Partner links and shared calendars (migrations 022–024)
+
+| What | How to use it |
+|------|---------------|
+| `partnerships` writes | Use `create_link_code`, `accept_link_code` and `dissolve_partnership`. Apps can't insert or update rows directly. Inviters can still delete their own rows, which ends the link for both people. Each person can have one partner. |
+| Shared calendar | Only through `get_shared_calendar(p_token text)`. It returns `share_label`, the settings the page uses (`seafarerName` only if there's no label), and each rotation's `start_date, end_date, crew_member, rotation_type`, or `NULL` if the token doesn't match. Don't add IDs, notes, locations or other settings. |
+| `share_links` reads | By the owner, or a manager of that person ("View as crew"). Never anonymously. |
+| `rotations` and `profiles` | Can't be read anonymously. A request without a login must get an error, not an empty list, because crew sync treats an empty list as "nothing on the server". |
+
+`get_shared_calendar` reads `profiles.settings`. If you rename that column or any setting the function lists, update the function and the crew share page together.
+
+---
+
+## Organisation invites (migrations 025 and 026)
+
+| What | How to use it |
+|------|---------------|
+| Pending invites | `list_my_org_invites()` returns the caller's own: `membership_id, invite_version, org_name, vessel_name, role, inviter_name, inviter_email, invited_at`. The inviter is `NULL` unless the database recorded who sent it. The organisation and vessel names are whatever the manager typed. Names are cut to 100 characters. Each recorded inviter gets one place, and their next invite appears after the first is answered. |
+| Answering one | `respond_to_org_invite(p_membership_id, p_invite_version, p_accept)` returns `accepted`, `declined` or `unavailable`. Pass the exact version the person saw: it fixes the organisation, role and sender, but not names. If they've already accepted that version, either answer returns `accepted` and changes nothing. Opening an invite link must never accept it. |
+| New memberships | The database sets `id`, `created_at`, `invited_by`, `invite_version` and `inviter_verified`. Managers can only invite people as `crew`. From 026, every invite is pending until that person accepts. The only exception is a creator joining their own organisation while it has no members, which is also the only time people can add themselves. Apps can't change who created an organisation. |
+| Changing rows | Apps can't update `org_memberships`, and can only update `end_date` on `crew_assignments`. Deleting a membership also ends that person's assignments in that organisation. |
+| What crew can see | From 026, crew only see their own assignments and vessel events in organisations they've accepted. |
+
+The membership trigger and `list_my_org_invites` use `org_memberships.invited_by` and `created_at`. `can_bootstrap_org` and `keep_org_creator` use `organizations.created_by`. Don't rename or remove these columns without updating those functions and triggers.
+
+---
+
+## Accepted access (migration 027)
+
+| What | How to use it |
+|------|---------------|
+| Who a manager can access | `is_manager_of_user` needs the person to have a current role and an accepted membership in that role's organisation. Removing them ends access straight away. Anyone who hasn't accepted or isn't a member has no schedule to show, apart from a removed member's kept past (030). **Don't treat that as an empty schedule.** |
+| Giving someone a role | They need a membership in the position's organisation, which can be pending, so add it first. The `INSERT` policy uses `can_assign(position, user)`, which only tells that organisation's managers and vessel admins who's a member. |
+| `get_vessel_rotations` | For the vessel's managers and vessel admins only. It only returns people who have accepted. Once a role has ended, it only returns rotations that overlap it and weren't written after its last day (UTC). `rotation_audit` decides that, because devices choose a rotation's `created_at`. From 030 it also returns the past rotations of people who had accepted and were then removed: only what was written by the day before removal, with `end_date` cut at that day. Saves, Undo and delete refuse them. |
+| Partner checks | Saves and Undo only use positions in organisations the caller manages, and only include people who have accepted there. If someone has several roles, the earliest one sets their partner position. |
+| Editing a rotation | `manager_upsert_rotation` raises `RT409` and changes nothing, its acknowledgement included, if the rotation is gone or belongs to someone else. A successful edit still clears its acknowledgement. |
+| Acknowledgements | In `manager_apply_rotation_batch`, a rotation's own `requires_ack` is used instead of `p_requires_ack`. Send it for days that haven't changed. |
+| Errors | Save, Undo and delete errors never include a user ID. |
+
+---
+
+## Schengen settings (migration 028): crew app only
+
+`schengen_settings` has one row per user with their nationality, permit, visa and trips. **Only the owner can use it.** Never let managers, partners or share links read it, use it in a function that bypasses row security, or add it to the realtime publication. The service role has no access either.
+
+- Don't put any of this in `profiles.settings`, because partners can read that.
+- To save, update the row whose `version` matches the one the app read, and add 1 to it. If nothing changes, another device saved first, so read and merge again.
+- The app can't delete rows. Reset All saves the default settings.
+- Deleting an account deletes its row, but existing rules can stop an account being deleted. `rotation_audit` needs to know who made each change, so admins can't delete an account that has rotations. `invited_by` can stop it too.
+
 ## Realtime publication (migration 019)
 
 The `supabase_realtime` publication is part of this contract: the crew app holds live
@@ -116,14 +166,14 @@ subscription must be added there, not via the dashboard.
 
 ## Columns safe to add or change without coordination
 
-These columns exist on the tables above but are **not consumed cross-app**. They can be added, modified, or removed without coordination between the crew app and management app:
+These columns exist on the tables above but are **not consumed cross-app**, and no function or trigger the other app relies on uses them. Postgres doesn't always stop you removing a column that a function uses, so search the migrations first. They can be added, modified, or removed without coordination between the crew app and management app:
 
 ### On crew-owned tables (management app does not read these)
 
 | Table | Safe Columns | Reason |
 |-------|-------------|--------|
 | `rotations` | `timezone` | Not returned by `get_vessel_rotations` or used by name in manager RPCs. Undo (021) restores whole rows, so read that section before changing any `rotations` column |
-| `profiles` | `default_timezone, settings, created_at, updated_at` | Not in any lookup RPC return types |
+| `profiles` | `default_timezone, created_at, updated_at` | Not in any lookup RPC return types |
 
 ### On management-owned tables (crew app does not read these)
 
@@ -131,9 +181,8 @@ These columns exist on the tables above but are **not consumed cross-app**. They
 |-------|-------------|--------|
 | `org_events` | `event_type_id, created_by, created_at` | Not in crew app's `LocalOrgEvent` type (`updated_at` joined the read set 2026-06-11 for TOAST-02) |
 | `org_event_types` | **entire table** | Crew app does not consume `org_event_types` |
-| `org_memberships` | `invited_by, created_at` | Not used in crew app org context hydration |
 | `vessels` | `imo_number` | Not in crew app vessel display |
-| `organizations` | `created_by, created_at, updated_at, settings` | Not consumed by crew app |
+| `organizations` | `created_at, updated_at, settings` | Not consumed by crew app |
 | `crew_positions` | `org_id, created_at, updated_at` | Not in crew app position display |
 | `crew_assignments` | `created_at, updated_at, created_by` | Not used in crew app assignment detection |
 
@@ -180,6 +229,6 @@ Revisit after ~30 days (early August 2026) and drop the ones still at zero:
 
 ---
 
-*Last updated: 2026-11-29*
+*Last updated: 2026-12-01*
 *Schema repo: `rotation-tracker-db` (git submodule at `./db` in both apps)*
 *Supabase project: `yuhdlfnvxhgeyemfmyjo.supabase.co`*

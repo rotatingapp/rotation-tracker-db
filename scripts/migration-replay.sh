@@ -130,9 +130,10 @@ BEGIN
   VALUES (gen_random_uuid(), 'P02 Test Org', v_manager_id)
   RETURNING id INTO v_org_id;
 
-  -- Manager membership (accepted)
+  -- Both have accepted, so only the assignment's end date can stop access
   INSERT INTO org_memberships (org_id, user_id, role, accepted_at)
-  VALUES (v_org_id, v_manager_id, 'manager', now());
+  VALUES (v_org_id, v_manager_id, 'manager', now()),
+         (v_org_id, v_crew_id, 'crew', now());
 
   -- Create vessel + position
   INSERT INTO vessels (id, org_id, name)
@@ -207,7 +208,8 @@ BEGIN
   RETURNING id INTO v_org_id;
 
   INSERT INTO org_memberships (org_id, user_id, role, accepted_at)
-  VALUES (v_org_id, v_manager_id, 'manager', now());
+  VALUES (v_org_id, v_manager_id, 'manager', now()),
+         (v_org_id, v_crew_id, 'crew', now());
 
   INSERT INTO vessels (id, org_id, name)
   VALUES (gen_random_uuid(), v_org_id, 'P04 Test Vessel')
@@ -293,7 +295,8 @@ BEGIN
   INSERT INTO organizations (id, name, created_by)
   VALUES (gen_random_uuid(), 'X01 Test Org', v_manager_id) RETURNING id INTO v_org_id;
   INSERT INTO org_memberships (org_id, user_id, role, accepted_at)
-  VALUES (v_org_id, v_manager_id, 'manager', now());
+  VALUES (v_org_id, v_manager_id, 'manager', now()),
+         (v_org_id, v_crew_id, 'crew', now());
   INSERT INTO vessels (id, org_id, name)
   VALUES (gen_random_uuid(), v_org_id, 'X01 Vessel') RETURNING id INTO v_vessel_id;
   INSERT INTO crew_positions (id, vessel_id, title)
@@ -408,6 +411,7 @@ DECLARE
   v_vessel_id   UUID;
   v_position_id UUID;
   v_rotation_id UUID;
+  v_own_id      UUID;
   v_ok          BOOLEAN;
   v_count       INT;
 BEGIN
@@ -421,7 +425,8 @@ BEGIN
   INSERT INTO organizations (id, name, created_by)
   VALUES (gen_random_uuid(), 'X03 Test Org', v_manager_id) RETURNING id INTO v_org_id;
   INSERT INTO org_memberships (org_id, user_id, role, accepted_at)
-  VALUES (v_org_id, v_manager_id, 'manager', now());
+  VALUES (v_org_id, v_manager_id, 'manager', now()),
+         (v_org_id, v_crew_a_id, 'crew', now());
   INSERT INTO vessels (id, org_id, name)
   VALUES (gen_random_uuid(), v_org_id, 'X03 Vessel') RETURNING id INTO v_vessel_id;
   INSERT INTO crew_positions (id, vessel_id, title)
@@ -478,10 +483,29 @@ BEGIN
     RAISE EXCEPTION 'X-03 FIXTURE FAILED: crew B acked crew A''s rotation — ownership check is broken';
   END IF;
 
+  -- (d) Crew B moves an ack from their own rotation to crew A's — must be REJECTED
+  INSERT INTO rotations (user_id, start_date, end_date, rotation_type, crew_member)
+  VALUES (v_crew_b_id, CURRENT_DATE, CURRENT_DATE + 14, 'onboard', 'crew_a') RETURNING id INTO v_own_id;
+  INSERT INTO rotation_acks (rotation_id, user_id, delivered_at) VALUES (v_own_id, v_crew_b_id, now());
+  UPDATE rotation_acks SET acknowledged_at = now() WHERE rotation_id = v_own_id;
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  IF v_count <> 1 THEN
+    RAISE EXCEPTION 'X-03 FIXTURE FAILED: crew B could not update their own ack';
+  END IF;
+  v_ok := false;
+  BEGIN
+    UPDATE rotation_acks SET rotation_id = v_rotation_id WHERE rotation_id = v_own_id;
+    v_ok := true;
+  EXCEPTION WHEN insufficient_privilege THEN v_ok := false;
+  END;
+  IF v_ok THEN
+    RAISE EXCEPTION 'X-03 FIXTURE FAILED: crew B moved their ack to crew A''s rotation';
+  END IF;
+
   -- Cleanup as superuser (RLS off)
   PERFORM set_config('role', 'postgres', true);
   DELETE FROM rotation_acks WHERE rotation_id = v_rotation_id;
-  DELETE FROM rotations WHERE user_id = v_crew_a_id;
+  DELETE FROM rotations WHERE user_id IN (v_crew_a_id, v_crew_b_id);
   DELETE FROM crew_assignments WHERE position_id = v_position_id;
   DELETE FROM crew_positions WHERE id = v_position_id;
   DELETE FROM vessels WHERE id = v_vessel_id;
@@ -589,7 +613,10 @@ INSERT INTO organizations (id, name, created_by) VALUES
 INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
   (pg_temp.id('org'), pg_temp.id('m1'), 'manager', now()),
   (pg_temp.id('org'), pg_temp.id('m2'), 'manager', now()),
-  (pg_temp.id('org2'), pg_temp.id('out'), 'manager', now());
+  (pg_temp.id('org2'), pg_temp.id('out'), 'manager', now()),
+  (pg_temp.id('org'), pg_temp.id('a'), 'crew', now()),
+  (pg_temp.id('org'), pg_temp.id('b'), 'crew', now()),
+  (pg_temp.id('org2'), pg_temp.id('c'), 'crew', now());
 INSERT INTO vessels (id, org_id, name) VALUES
   (pg_temp.id('v'), pg_temp.id('org'), 'X04 Vessel'), (pg_temp.id('v2'), pg_temp.id('org2'), 'X04 Other Vessel');
 INSERT INTO crew_positions (id, vessel_id, title) VALUES
@@ -980,7 +1007,8 @@ SQL
 # Allowed exceptions (documented in 014_function_grants_and_guards.sql):
 #   - get_partner_id()          — RLS policy helper on rotations/profiles quals;
 #   - is_manager_of_user(uuid)  — evaluated during anon share-link reads.
-# Both are caller-scoped predicates returning NULL/false for anon.
+# These two are caller-scoped predicates returning NULL/false for anon.
+#   - get_shared_calendar(text) — the share page; needs the exact token (023).
 # ---------------------------------------------------------------------------
 echo "==> Running SEC-01 assertion (no anon-executable SECURITY DEFINER functions)..."
 
@@ -997,7 +1025,8 @@ WHERE n.nspname = 'public'
   AND p.prosecdef
   AND (
     pr.grantee = 'PUBLIC'
-    OR (pr.grantee = 'anon' AND p.proname NOT IN ('get_partner_id', 'is_manager_of_user'))
+    OR (pr.grantee = 'anon' AND p.oid::regprocedure::text NOT IN (
+      'get_partner_id()', 'is_manager_of_user(uuid)', 'get_shared_calendar(text)'))
   );
 SQL
 ) || SEC01_RESULT="psql failed: $SEC01_RESULT"
