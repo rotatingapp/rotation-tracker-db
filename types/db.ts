@@ -24,6 +24,7 @@ export type Database = {
           updated_at: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           end_date?: string | null
@@ -63,6 +64,7 @@ export type Database = {
           updated_at: string | null
           vessel_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string
@@ -102,6 +104,7 @@ export type Database = {
           updated_at: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           date: string
@@ -131,6 +134,7 @@ export type Database = {
           recur_yearly: boolean
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           created_by?: string
@@ -162,6 +166,7 @@ export type Database = {
           updated_at: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           content?: string
           created_at?: string | null
@@ -190,6 +195,7 @@ export type Database = {
           sort_order: number | null
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           default_color?: string
@@ -233,6 +239,7 @@ export type Database = {
           updated_at: string | null
           vessel_id: string
         }
+        ComputedFields: never
         Insert: {
           color?: string | null
           created_at?: string | null
@@ -283,16 +290,21 @@ export type Database = {
           accepted_at: string | null
           created_at: string | null
           id: string
+          invite_version: string
           invited_by: string | null
+          inviter_verified: boolean
           org_id: string
           role: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           accepted_at?: string | null
           created_at?: string | null
           id?: string
+          invite_version?: string
           invited_by?: string | null
+          inviter_verified?: boolean
           org_id: string
           role?: string
           user_id: string
@@ -301,7 +313,9 @@ export type Database = {
           accepted_at?: string | null
           created_at?: string | null
           id?: string
+          invite_version?: string
           invited_by?: string | null
+          inviter_verified?: boolean
           org_id?: string
           role?: string
           user_id?: string
@@ -326,6 +340,7 @@ export type Database = {
           type: string
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           created_by: string
@@ -357,6 +372,7 @@ export type Database = {
           status: string
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string
@@ -389,6 +405,7 @@ export type Database = {
           settings: Json | null
           updated_at: string | null
         }
+        ComputedFields: never
         Insert: {
           avatar_url?: string | null
           created_at?: string | null
@@ -409,6 +426,40 @@ export type Database = {
         }
         Relationships: []
       }
+      removed_crew_history: {
+        Row: {
+          assignment_id: string
+          org_id: string
+          until: string
+        }
+        ComputedFields: never
+        Insert: {
+          assignment_id: string
+          org_id: string
+          until: string
+        }
+        Update: {
+          assignment_id?: string
+          org_id?: string
+          until?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "removed_crew_history_assignment_id_fkey"
+            columns: ["assignment_id"]
+            isOneToOne: true
+            referencedRelation: "crew_assignments"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "removed_crew_history_org_id_fkey"
+            columns: ["org_id"]
+            isOneToOne: false
+            referencedRelation: "organizations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       rotation_acks: {
         Row: {
           acknowledged_at: string | null
@@ -416,6 +467,7 @@ export type Database = {
           rotation_id: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           acknowledged_at?: string | null
           delivered_at?: string | null
@@ -452,6 +504,7 @@ export type Database = {
           seq: number
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           action: string
           actor_id: string
@@ -498,6 +551,7 @@ export type Database = {
           updated_at: string | null
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           created_via?: string | null
@@ -536,17 +590,18 @@ export type Database = {
       }
       schengen_settings: {
         Row: {
-          settings: Json
+          settings: NonNullable<Json>
           user_id: string
           version: number
         }
+        ComputedFields: never
         Insert: {
-          settings: Json
+          settings: NonNullable<Json>
           user_id: string
           version?: number
         }
         Update: {
-          settings?: Json
+          settings?: NonNullable<Json>
           user_id?: string
           version?: number
         }
@@ -560,6 +615,7 @@ export type Database = {
           token: string
           user_id: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string
@@ -586,6 +642,7 @@ export type Database = {
           updated_at: string | null
           vessel_type: string | null
         }
+        ComputedFields: never
         Insert: {
           created_at?: string | null
           id?: string
@@ -620,9 +677,18 @@ export type Database = {
     }
     Functions: {
       accept_link_code: { Args: { code: string }; Returns: string }
-      create_link_code: { Args: never; Returns: string }
-      dissolve_partnership: { Args: never; Returns: undefined }
-      get_partner_id: { Args: never; Returns: string }
+      can_assign: {
+        Args: { p_position_id: string; p_user_id: string }
+        Returns: boolean
+      }
+      can_bootstrap_org: { Args: { p_org_id: string }; Returns: boolean }
+      create_link_code: { Args: Record<PropertyKey, never>; Returns: string }
+      dissolve_partnership: {
+        Args: Record<PropertyKey, never>
+        Returns: undefined
+      }
+      get_partner_id: { Args: Record<PropertyKey, never>; Returns: string }
+      get_shared_calendar: { Args: { p_token: string }; Returns: Json }
       get_vessel_rotations: {
         Args: { p_end_date: string; p_start_date: string; p_vessel_id: string }
         Returns: {
@@ -640,12 +706,33 @@ export type Database = {
           user_id: string
         }[]
       }
+      has_accepted_position_org: {
+        Args: { p_position_id: string }
+        Returns: boolean
+      }
       is_manager_of_user: {
         Args: { p_target_user_id: string }
         Returns: boolean
       }
       is_org_creator: { Args: { p_org_id: string }; Returns: boolean }
       is_org_manager: { Args: { p_org_id: string }; Returns: boolean }
+      list_my_org_invites: {
+        Args: Record<PropertyKey, never>
+        Returns: {
+          invite_version: string
+          invited_at: string
+          inviter_email: string
+          inviter_name: string
+          membership_id: string
+          org_name: string
+          role: string
+          vessel_name: string
+        }[]
+      }
+      lock_partner_users: {
+        Args: { p_a: string; p_b: string }
+        Returns: undefined
+      }
       lookup_user_by_email: {
         Args: { p_email: string }
         Returns: {
@@ -671,6 +758,17 @@ export type Database = {
           id: string
         }[]
       }
+      managed_onboard_rotations: {
+        Args: {
+          p_end_date: string
+          p_position_id: string
+          p_start_date: string
+        }
+        Returns: {
+          rotation_id: string
+        }[]
+      }
+      managed_rotation_pair: { Args: { p_user_id: string }; Returns: string }
       manager_add_important_date: {
         Args: {
           p_date: string
@@ -723,6 +821,14 @@ export type Database = {
         }
         Returns: string
       }
+      respond_to_org_invite: {
+        Args: {
+          p_accept: boolean
+          p_invite_version: string
+          p_membership_id: string
+        }
+        Returns: string
+      }
     }
     Enums: {
       [_ in never]: never
@@ -741,12 +847,12 @@ export type Tables<
   DefaultSchemaTableNameOrOptions extends
     | keyof (DefaultSchema["Tables"] & DefaultSchema["Views"])
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof (DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"] &
         DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Views"])
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -770,11 +876,11 @@ export type TablesInsert<
   DefaultSchemaTableNameOrOptions extends
     | keyof DefaultSchema["Tables"]
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -795,11 +901,11 @@ export type TablesUpdate<
   DefaultSchemaTableNameOrOptions extends
     | keyof DefaultSchema["Tables"]
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -820,11 +926,11 @@ export type Enums<
   DefaultSchemaEnumNameOrOptions extends
     | keyof DefaultSchema["Enums"]
     | { schema: keyof DatabaseWithoutInternals },
-  EnumName extends DefaultSchemaEnumNameOrOptions extends {
+  EnumName extends (DefaultSchemaEnumNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaEnumNameOrOptions["schema"]]["Enums"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaEnumNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -837,11 +943,11 @@ export type CompositeTypes<
   PublicCompositeTypeNameOrOptions extends
     | keyof DefaultSchema["CompositeTypes"]
     | { schema: keyof DatabaseWithoutInternals },
-  CompositeTypeName extends PublicCompositeTypeNameOrOptions extends {
+  CompositeTypeName extends (PublicCompositeTypeNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[PublicCompositeTypeNameOrOptions["schema"]]["CompositeTypes"]
-    : never = never,
+    : never) = never,
 > = PublicCompositeTypeNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
