@@ -1860,7 +1860,8 @@ BEGIN
   PERFORM pg_temp.up('partners', 'c', false, v_old, v_old);          -- through the partner's sign-in
   PERFORM pg_temp.act('u');
   INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, created_at, updated_at)
-  VALUES (pg_temp.id('u_mgr'), pg_temp.id('u'), CURRENT_DATE + 40, CURRENT_DATE + 44, 'onboard', 'crew_a', 'manager', v_old, v_old);
+  VALUES (pg_temp.id('u_mgr'), pg_temp.id('u'), CURRENT_DATE + 40, CURRENT_DATE + 44, 'onboard', 'crew_a', 'manager', v_old, v_old)
+  ON CONFLICT (id) DO NOTHING;                                      -- left by the clear: reported above
   PERFORM pg_temp.act('postgres');
   IF pg_temp.has('mine') THEN v_fail := v_fail || 'an upload put back a cleared row'::text; END IF;
   IF pg_temp.has('offline') THEN v_fail := v_fail || 'an upload added a row from before the clear'::text; END IF;
