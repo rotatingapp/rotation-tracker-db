@@ -1425,6 +1425,33 @@ BEGIN
     (SELECT end_date = '2041-03-15' FROM rotations WHERE id = pg_temp.id('mopen')));
 END $b$);
 
+SELECT pg_temp.expect('managers write crew rows only through the manager functions', $b$
+DECLARE v_before JSONB := jsonb_build_array(pg_temp.content('mlock'), pg_temp.content('mopen'), pg_temp.content('copen'));
+        v_row JSONB := jsonb_build_array(pg_temp.changed('copen', '{"end_date":"2041-01-20"}'));
+        v_err TEXT;
+        v_n INT;
+        v_total INT := 0;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_err := pg_temp.err(format($q$INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member)
+                                 VALUES (%L, %L, '2041-11-10', '2041-11-12', 'off', 'crew_a')$q$,
+                              pg_temp.id('mdirect'), pg_temp.id('c')));
+  PERFORM pg_temp.ok('a direct insert for crew gave ' || v_err, v_err LIKE '42501 %');
+  v_err := pg_temp.err(format('SELECT pg_temp.upload(%L)', v_row));
+  PERFORM pg_temp.ok('an upload of a crew row gave ' || v_err, v_err LIKE '42501 %');
+  UPDATE rotations SET locked = false WHERE id = pg_temp.id('mlock');
+  GET DIAGNOSTICS v_n = ROW_COUNT; v_total := v_total + v_n;
+  UPDATE rotations SET end_date = end_date + 5 WHERE id IN (pg_temp.id('mopen'), pg_temp.id('copen'));
+  GET DIAGNOSTICS v_n = ROW_COUNT; v_total := v_total + v_n;
+  DELETE FROM rotations WHERE id IN (pg_temp.id('mlock'), pg_temp.id('mopen'), pg_temp.id('copen'));
+  GET DIAGNOSTICS v_n = ROW_COUNT; v_total := v_total + v_n;
+  PERFORM pg_temp.ok('direct updates and deletes touched ' || v_total || ' crew rows', v_total = 0);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a crew row changed',
+    v_before = jsonb_build_array(pg_temp.content('mlock'), pg_temp.content('mopen'), pg_temp.content('copen')));
+  PERFORM pg_temp.ok('the direct insert was saved', pg_temp.content('mdirect') IS NULL);
+END $b$);
+
 SELECT pg_temp.expect('a manager schedules, edits and locks their own days in management, but not from the crew app', $b$
 DECLARE v_id UUID; v_before JSONB := pg_temp.content('mown');
 BEGIN
