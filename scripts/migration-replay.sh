@@ -1297,8 +1297,8 @@ BEGIN
     (SELECT notes = 'edited' FROM rotations WHERE id = pg_temp.id('copen')));
 END $b$);
 
-SELECT pg_temp.expect('an unchanged upload of a locked row writes nothing', $b$
-DECLARE v_row JSONB := jsonb_build_array(pg_temp.changed('mlock', '{}'));
+SELECT pg_temp.expect('an unchanged upload of a locked row writes nothing, whatever updated_at the device has', $b$
+DECLARE v_row JSONB := jsonb_build_array(pg_temp.changed('mlock', '{"updated_at":"2001-01-01"}'));
         v_audits INT := pg_temp.audits('mlock');
 BEGIN
   PERFORM pg_temp.as_user('c');
@@ -1332,6 +1332,17 @@ BEGIN
   PERFORM pg_temp.ok('a manager-marked row was saved', pg_temp.content('new1') IS NULL);
   PERFORM pg_temp.ok('a locked row was saved locked',
     (SELECT NOT locked AND NOT requires_ack AND created_via = 'crew' FROM rotations WHERE id = pg_temp.id('new2')));
+END $b$);
+
+SELECT pg_temp.expect('crew edits keep who a row belongs to and its id', $b$
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  UPDATE rotations SET user_id = pg_temp.id('p'), notes = 'moved' WHERE id = pg_temp.id('copen');
+  UPDATE rotations SET id = pg_temp.id('cmoved') WHERE id = pg_temp.id('copen');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the row moved to the partner, or its edit was lost',
+    (SELECT user_id = pg_temp.id('c') AND notes = 'moved' FROM rotations WHERE id = pg_temp.id('copen')));
+  PERFORM pg_temp.ok('the row''s id changed', pg_temp.content('cmoved') IS NULL);
 END $b$);
 
 -- An upload of a row that's already here goes on to the update rules, so it must hold the
@@ -1393,6 +1404,17 @@ BEGIN
     (SELECT NOT locked AND created_via = 'crew' FROM rotations WHERE id = pg_temp.id('pnew2')));
 END $b$);
 
+SELECT pg_temp.expect('only the owner deletes their rows, even rows they can edit', $b$
+DECLARE v_n INT;
+BEGIN
+  PERFORM pg_temp.as_user('p');
+  DELETE FROM rotations WHERE id = pg_temp.id('copen');
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  PERFORM pg_temp.ok('the partner deleted ' || v_n || ' rows', v_n = 0);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the open crew row is gone', pg_temp.content('copen') IS NOT NULL);
+END $b$);
+
 -- ── Managers ────────────────────────────────────────────────────────────────
 SELECT pg_temp.expect('managers must unlock before editing or deleting (RT423), checked after access', $b$
 DECLARE v_before JSONB := pg_temp.content('mlock');
@@ -1402,7 +1424,13 @@ BEGIN
   PERFORM pg_temp.as_user('m3');
   v_err := pg_temp.err(format('SELECT manager_delete_rotation(%L)', pg_temp.id('mlock')));
   PERFORM pg_temp.ok('another org''s manager got ' || v_err, v_err LIKE 'P0001 Not authorized%');
+  v_err := pg_temp.err(format($q$SELECT manager_upsert_rotation(%L, '2041-04-01', '2041-04-12', 'off', 'crew_a', %L)$q$,
+                              pg_temp.id('c'), pg_temp.id('mlock')));
+  PERFORM pg_temp.ok('another org''s manager editing got ' || v_err, v_err LIKE 'P0001 Not authorized%');
   PERFORM pg_temp.as_user('m');
+  v_err := pg_temp.err(format($q$SELECT manager_upsert_rotation(%L, '2041-04-01', '2041-04-12', 'off', 'crew_a', %L)$q$,
+                              pg_temp.id('m'), pg_temp.id('mlock')));
+  PERFORM pg_temp.ok('editing a locked row as someone else''s gave ' || v_err, v_err LIKE 'RT409 %');
   v_err := pg_temp.err(format('SELECT manager_delete_rotation(%L)', pg_temp.id('mlock')));
   PERFORM pg_temp.ok('deleting a locked row gave ' || v_err, v_err = 'RT423 Rotation is locked: unlock it first');
   v_err := pg_temp.err(format($q$SELECT manager_upsert_rotation(%L, '2041-04-01', '2041-04-12', 'off', 'crew_a', %L)$q$,
@@ -1540,6 +1568,14 @@ BEGIN
     has_function_privilege('authenticated', 'public.is_managed_crew(uuid)', 'EXECUTE')
     AND NOT has_function_privilege('anon', 'public.is_managed_crew(uuid)', 'EXECUTE')
     AND NOT has_function_privilege('authenticated', 'public.guard_direct_rotation_write()', 'EXECUTE'));
+END $b$);
+
+SELECT pg_temp.expect('a role ending today still has a manager', $b$
+BEGIN
+  UPDATE crew_assignments SET end_date = CURRENT_DATE WHERE user_id = pg_temp.id('c');
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('a role ending today doesn''t count', public.is_managed_crew(pg_temp.id('c')));
+  PERFORM pg_temp.as_admin();
 END $b$);
 
 -- ── 031's one-off clean-ups, on the rows added before it ────────────────────
