@@ -1990,6 +1990,18 @@ BEGIN
     IF NOT pg_temp.has('others') OR NOT pg_temp.has('p_own') OR NOT pg_temp.has('p_own2') THEN
       v_fail := v_fail || 'a clear removed another person''s row'::text;
     END IF;
+
+    -- ── A new profile written directly starts with no clear times ────────────
+    DELETE FROM profiles WHERE id = pg_temp.id('o');
+    PERFORM pg_temp.act('o');
+    INSERT INTO profiles (id, rotations_cleared_at, projections_cleared_at) VALUES (pg_temp.id('o'), now(), now());
+    PERFORM pg_temp.act('postgres');
+    IF NOT EXISTS (SELECT 1 FROM profiles WHERE id = pg_temp.id('o')) THEN
+      v_fail := v_fail || 'a new profile wasn''t saved'::text;
+    ELSIF pg_temp.cleared('o', 'rotations_cleared_at') IS NOT NULL
+       OR pg_temp.cleared('o', 'projections_cleared_at') IS NOT NULL THEN
+      v_fail := v_fail || 'a new profile was saved with a clear time'::text;
+    END IF;
   END IF;
 
   PERFORM pg_temp.act('postgres');
