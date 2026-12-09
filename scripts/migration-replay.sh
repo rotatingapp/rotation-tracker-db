@@ -2821,7 +2821,7 @@ SQL
 # before the new start (or replaces one that wouldn't have started by then), then adds the
 # new role. Rotations aren't touched. RT409 means the role has changed, isn't the
 # caller's to change, or they already hold that position; 42501 means the new position
-# is in another organisation. Signed-in users can call it, and anon can't.
+# is in another organisation. Signed-in users can call it; anon and the service role can't.
 # ---------------------------------------------------------------------------
 echo "==> Running X-10 fixture (Reassign in one step)..."
 
@@ -2944,6 +2944,8 @@ BEGIN
   PERFORM pg_temp.ok('the manager lost access', public.is_manager_of_user(pg_temp.id('h')));
   v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p2'), CURRENT_DATE);
   PERFORM pg_temp.ok('the same Reassign again gave ' || v, v = 'RT409');
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p3'), CURRENT_DATE);
+  PERFORM pg_temp.ok('reassigning the ended role to another position gave ' || v, v = 'RT409');
   PERFORM pg_temp.as_admin();
   PERFORM pg_temp.ok('the old role didn''t end the day before',
     (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_h')) = CURRENT_DATE - 1);
@@ -3019,9 +3021,10 @@ BEGIN
   PERFORM pg_temp.ok('a position in their other organisation got ' || v, v = '42501');
   PERFORM pg_temp.as_admin();
   PERFORM pg_temp.ok('their roles changed', pg_temp.roles('h') = v_roles);
-  PERFORM pg_temp.ok('signed-in users can''t run Reassign, or anon can',
+  PERFORM pg_temp.ok('signed-in users can''t run Reassign, or anon or the service role can',
     has_function_privilege('authenticated', 'public.manager_reassign_role(uuid, uuid, date)', 'EXECUTE')
-    AND NOT has_function_privilege('anon', 'public.manager_reassign_role(uuid, uuid, date)', 'EXECUTE'));
+    AND NOT has_function_privilege('anon', 'public.manager_reassign_role(uuid, uuid, date)', 'EXECUTE')
+    AND NOT has_function_privilege('service_role', 'public.manager_reassign_role(uuid, uuid, date)', 'EXECUTE'));
 END $b$);
 
 SELECT pg_temp.expect('a future Reassign keeps the old role until the day before', $b$
