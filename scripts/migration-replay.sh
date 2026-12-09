@@ -2535,25 +2535,29 @@ BEGIN
   END;
 END $$;
 
--- m manages the vessel. g and k accepted 60 days ago; m removes g, whose role is kept. k
--- is still a member, with an ended role in another position. m also manages org3, where
--- t's role is kept.
+-- m manages the vessel, and va is its vessel admin. g and k accepted 60 days ago; m
+-- removes g, whose role is kept. k is still a member, with an ended role in another
+-- position. m also manages org2, and org3, where t's role is kept.
 DO $$
 BEGIN
   INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
   SELECT pg_temp.id(n), 'x08-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
-  FROM unnest(ARRAY['m', 'g', 'k', 't']) n;
+  FROM unnest(ARRAY['m', 'va', 'g', 'k', 't']) n;
   INSERT INTO organizations (id, name, created_by) VALUES
     (pg_temp.id('org'), 'X08 Org', pg_temp.id('m')),
+    (pg_temp.id('org2'), 'X08 Org Two', pg_temp.id('m')),
     (pg_temp.id('org3'), 'X08 Org Three', pg_temp.id('m'));
   INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
     (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('va'), 'vessel_admin', now() - interval '400 days'),
+    (pg_temp.id('org2'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
     (pg_temp.id('org'), pg_temp.id('g'), 'crew', now() - interval '60 days'),
     (pg_temp.id('org'), pg_temp.id('k'), 'crew', now() - interval '60 days'),
     (pg_temp.id('org3'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
     (pg_temp.id('org3'), pg_temp.id('t'), 'crew', now() - interval '60 days');
   INSERT INTO vessels (id, org_id, name) VALUES
     (pg_temp.id('v'), pg_temp.id('org'), 'X08 Vessel'),
+    (pg_temp.id('v2'), pg_temp.id('org2'), 'X08 Vessel Two'),
     (pg_temp.id('v3'), pg_temp.id('org3'), 'X08 Vessel Three');
   INSERT INTO crew_positions (id, vessel_id, title) VALUES
     (pg_temp.id('pos_g'), pg_temp.id('v'), 'X08 Deck'),
@@ -2597,6 +2601,21 @@ BEGIN
   PERFORM pg_temp.ok('the kept rotation isn''t shown', pg_temp.shown('rot_g'));
 END $b$);
 
+SELECT pg_temp.expect('a vessel admin can''t delete or change a kept role or its position', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('va');
+  v := pg_temp.run(format('DELETE FROM public.crew_assignments WHERE id = %L', pg_temp.id('role_g')));
+  PERFORM pg_temp.ok('deleting the role gave ' || v, v = 'RT412');
+  v := pg_temp.run(format('UPDATE public.crew_assignments SET end_date = CURRENT_DATE - 5 WHERE id = %L', pg_temp.id('role_g')));
+  PERFORM pg_temp.ok('moving its end date gave ' || v, v = 'RT412');
+  v := pg_temp.run(format('DELETE FROM public.crew_positions WHERE id = %L', pg_temp.id('pos_g')));
+  PERFORM pg_temp.ok('deleting its position gave ' || v, v = 'RT412');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the role, its position or what''s kept is gone',
+    pg_temp.has('crew_assignments', 'role_g') AND pg_temp.has('crew_positions', 'pos_g') AND pg_temp.kept('role_g'));
+END $b$);
+
 SELECT pg_temp.expect('a position with a kept role can''t be deleted', $b$
 DECLARE v TEXT;
 BEGIN
@@ -2619,13 +2638,9 @@ END $b$);
 SELECT pg_temp.expect('a vessel or position can''t move to another organisation', $b$
 DECLARE v TEXT;
 BEGIN
-  -- m sets up a second organisation of their own
   PERFORM pg_temp.as_user('m');
-  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org2'), 'X08 Org Two', pg_temp.id('m'));
-  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES (pg_temp.id('org2'), pg_temp.id('m'), 'manager', now());
   v := pg_temp.run(format('UPDATE public.vessels SET org_id = %L WHERE id = %L', pg_temp.id('org2'), pg_temp.id('v')));
   PERFORM pg_temp.ok('moving the vessel gave ' || v, v = '42501');
-  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v2'), pg_temp.id('org2'), 'X08 Vessel Two');
   v := pg_temp.run(format('UPDATE public.crew_positions SET vessel_id = %L WHERE id = %L', pg_temp.id('v2'), pg_temp.id('pos_g')));
   PERFORM pg_temp.ok('moving a position with a kept role gave ' || v, v = '42501');
   v := pg_temp.run(format('UPDATE public.crew_positions SET vessel_id = %L WHERE id = %L', pg_temp.id('v2'), pg_temp.id('pos_free')));
