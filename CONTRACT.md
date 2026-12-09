@@ -115,7 +115,7 @@ ID and reverses the whole save, or refuses and changes nothing (X-04 replay fixt
 | Pending invites | `list_my_org_invites()` returns the caller's own: `membership_id, invite_version, org_name, vessel_name, role, inviter_name, inviter_email, invited_at`. The inviter is `NULL` unless the database recorded who sent it. The organisation and vessel names are whatever the manager typed. Names are cut to 100 characters. Each recorded inviter gets one place, and their next invite appears after the first is answered. |
 | Answering one | `respond_to_org_invite(p_membership_id, p_invite_version, p_accept)` returns `accepted`, `declined` or `unavailable`. Pass the exact version the person saw: it fixes the organisation, role and sender, but not names. If they've already accepted that version, either answer returns `accepted` and changes nothing. Opening an invite link must never accept it. |
 | New memberships | The database sets `id`, `created_at`, `invited_by`, `invite_version` and `inviter_verified`. Managers can only invite people as `crew`. From 026, every invite is pending until that person accepts. The only exception is a creator joining their own organisation while it has no members, which is also the only time people can add themselves. Apps can't change who created an organisation. |
-| Changing rows | Apps can't update `org_memberships`, and can only update `end_date` on `crew_assignments`. Deleting a membership also ends that person's assignments in that organisation. |
+| Changing rows | Apps can't update `org_memberships`, and can only update `end_date` on `crew_assignments`. Deleting a membership also ends that person's assignments in that organisation. From 033, an ended role's end date can only stay or move earlier, kept roles and their positions can't be changed or deleted, and a vessel's organisation and a position's vessel can't change (see "Roles, kept history and one vessel"). |
 | What crew can see | From 026, crew only see their own assignments and vessel events in organisations they've accepted. |
 
 The membership trigger and `list_my_org_invites` use `org_memberships.invited_by` and `created_at`. `can_bootstrap_org` and `keep_org_creator` use `organizations.created_by`. Don't rename or remove these columns without updating those functions and triggers.
@@ -128,7 +128,7 @@ The membership trigger and `list_my_org_invites` use `org_memberships.invited_by
 |------|---------------|
 | Who a manager can access | `is_manager_of_user` needs the person to have a current role and an accepted membership in that role's organisation. Removing them ends access straight away. Anyone who hasn't accepted or isn't a member has no schedule to show, apart from a removed member's kept past (030). **Don't treat that as an empty schedule.** |
 | Giving someone a role | They need a membership in the position's organisation, which can be pending, so add it first. The `INSERT` policy uses `can_assign(position, user)`, which only tells that organisation's managers and vessel admins who's a member. |
-| `get_vessel_rotations` | For the vessel's managers and vessel admins only. It only returns people who have accepted. Once a role has ended, it only returns rotations that overlap it and weren't written after its last day (UTC). `rotation_audit` decides that, because devices choose a rotation's `created_at`. From 030 it also returns the past rotations of people who had accepted and were then removed: only what was written by the day before removal, with `end_date` cut at that day. Saves, Undo and delete refuse them. |
+| `get_vessel_rotations` | For the vessel's managers and vessel admins only. It only returns people who have accepted. Once a role has ended, it only returns rotations that overlap it and weren't written after its last day (UTC). `rotation_audit` decides that, because devices choose a rotation's `created_at`. From 030 it also returns the past rotations of people who had accepted and were then removed: only what was written by the day before removal, with `end_date` cut at that day. Saves, Undo and delete refuse them. From 033, an ended role only counts if it ran on or after the day (UTC) the person accepted, both here and in what's kept when they're removed. |
 | Partner checks | Saves and Undo only use positions in organisations the caller manages, and only include people who have accepted there. If someone has several roles, the earliest one sets their partner position. |
 | Editing a rotation | `manager_upsert_rotation` raises `RT409` and changes nothing, its acknowledgement included, if the rotation is gone or belongs to someone else. A successful edit still clears its acknowledgement. |
 | Acknowledgements | In `manager_apply_rotation_batch`, a rotation's own `requires_ack` is used instead of `p_requires_ack`. Send it for days that haven't changed. |
@@ -171,6 +171,23 @@ still has a copy.
 | Crew devices | A device should treat a row as cleared when both its times are before the server's clear time for its type, and re-date rows it made while the clear was running so they aren't treated as cleared. Rows the manager holds that are older than a clear are ones the clear kept, so devices should keep showing them. |
 | Older crew versions | They delete directly and keep their clear time in the settings JSON only. 032 doesn't change that: those clears set no server time. Their uploads follow the direct-write rule once the person has cleared with the function. |
 | Management | Nothing to change. Its writes go through the manager functions. A manager write that overlaps a crew clear by under a second can restore a row the crew app then hides; this is accepted. |
+
+---
+
+## Roles, kept history and one vessel (migration 033)
+
+| What | How it works |
+|------|--------------|
+| One vessel per organisation | The unique index `vessels_one_per_org` allows one vessel per organisation: a second `INSERT` raises `23505`. Apps can't delete a vessel (a `DELETE` affects 0 rows). Deleting the organisation still deletes it. |
+| Owners don't change | Apps can't change `vessels.org_id` or `crew_positions.vessel_id` (`42501`). Their other columns can be updated as before. |
+| Only roles held while accepted | An ended role only counts for managers if it ran on or after the day (UTC) the person accepted their current membership, in `get_vessel_rotations` and in what's kept when they're removed. A role still running that day counts in full. Someone who accepts and is removed on the same day keeps nothing. |
+| `RT410`: an ended role | Once a role's `end_date` is before today, apps can only keep it or move it earlier. Clearing it or moving it later raises `'This role has ended: add a new role instead'` with SQLSTATE `RT410`. A current role (no end date, or today or later) can still be ended, moved or cleared. An ended role that isn't kept can still be deleted. To bring someone back, add a new role. |
+| `RT412`: a kept role | A role kept for someone who was removed (025, 030) can't be deleted or have its `end_date` changed by apps (`RT412`), and neither can a position with a kept role be deleted. Deleting the organisation, or the person's account, still removes everything. |
+| `has_kept_history(p_assignment_id uuid, p_position_id uuid) → boolean` | True if that role, or a role in that position, is kept. Only the organisation's managers and vessel admins can get true. Signed-in users can call it. |
+| `manager_reassign_role(p_assignment_id uuid, p_position_id uuid, p_start_date date) → uuid` | Moves someone's open role to another position in the same organisation from `p_start_date`, in one step, and returns the new role's id. Every open role they have in that organisation ends the day before `p_start_date`; one that wouldn't have started by then is removed instead. Rotations, acknowledgements, locks and Undo are unchanged. It allows the same people as `can_assign`, so pending members and the manager themselves can be reassigned. Signed-in users can call it. |
+| Reassign errors | `RT409`: the role is gone, has ended or isn't the caller's to change, or they already hold that position (so a repeated Reassign raises `RT409`). `42501`: the position isn't in the role's organisation, or they can't be given it. `22004`: an argument is missing. Nothing is saved after an error. |
+| Management | Reassign should call `manager_reassign_role` rather than add a role. Show `RT410` and `RT412` as refusals, not as missing access. A future-dated Reassign leaves the old role current until the day before. |
+| Crew app | Nothing to change. Reassign leaves one current role. |
 
 ---
 
@@ -268,6 +285,6 @@ Revisit after ~30 days (early August 2026) and drop the ones still at zero:
 
 ---
 
-*Last updated: 2026-12-01*
+*Last updated: 2026-12-09*
 *Schema repo: `rotation-tracker-db` (git submodule at `./db` in both apps)*
 *Supabase project: `yuhdlfnvxhgeyemfmyjo.supabase.co`*

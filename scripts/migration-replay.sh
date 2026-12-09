@@ -2,10 +2,11 @@
 # migration-replay.sh
 #
 # Applies all migrations to a local Supabase instance and runs fixture
-# assertions P-02, P-04, X-01 to X-05 and R9-6, plus the SEC-01 grant check.
+# assertions P-02, P-04, X-01 to X-10 and R9-6, plus the SEC-01 grant check.
 # Once the migrations apply, every check runs even if one fails. Any failure
 # still makes the script exit with an error. Just before 031, it adds the rows
-# X-05 uses to check 031's one-off clean-ups.
+# X-05 uses to check 031's one-off clean-ups. Just before 033, it checks that 033
+# refuses data that breaks its rules and changes nothing.
 #
 # Prerequisites:
 #   - supabase start has already been run (local Supabase Docker stack is up)
@@ -166,14 +167,70 @@ BEGIN
   PERFORM set_config('role', 'postgres', true);
   UPDATE rotation_audit SET created_at = now() - interval '25 days' WHERE user_id = pg_temp.id('h0');
   UPDATE crew_assignments SET end_date = CURRENT_DATE - 10 WHERE user_id = pg_temp.id('h0');
+  -- They accepted before they went aboard. From 033, only roles held while accepted count.
+  UPDATE org_memberships SET accepted_at = now() - interval '60 days' WHERE user_id = pg_temp.id('h0');
 END $$;
 SQL
+
+# Data 033 must refuse to run on. Just before 033 is applied, each is added in a transaction
+# that then runs 033 and is never committed: 033 must stop with the error on the first line
+# (after "-- expect: ") and leave the database as it was.
+read -r -d '' GUARD_033_TWO_VESSELS <<'SQL' || true
+-- expect: 033: an organisation has more than one vessel
+INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+VALUES (md5('g033-m')::uuid, 'g033-m-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated');
+INSERT INTO organizations (id, name, created_by) VALUES (md5('g033-org')::uuid, 'G033 Org', md5('g033-m')::uuid);
+INSERT INTO vessels (org_id, name) VALUES (md5('g033-org')::uuid, 'G033 One'), (md5('g033-org')::uuid, 'G033 Two');
+SQL
+
+read -r -d '' GUARD_033_OPEN_KEPT <<'SQL' || true
+-- expect: 033: a kept role is still current
+INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+VALUES (md5('g033-c')::uuid, 'g033-c-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated');
+INSERT INTO organizations (id, name, created_by) VALUES (md5('g033-org')::uuid, 'G033 Org', md5('g033-c')::uuid);
+INSERT INTO vessels (id, org_id, name) VALUES (md5('g033-v')::uuid, md5('g033-org')::uuid, 'G033 Vessel');
+INSERT INTO crew_positions (id, vessel_id, title) VALUES (md5('g033-p')::uuid, md5('g033-v')::uuid, 'G033 Deck');
+INSERT INTO crew_assignments (id, position_id, user_id, start_date)
+VALUES (md5('g033-r')::uuid, md5('g033-p')::uuid, md5('g033-c')::uuid, CURRENT_DATE - 10);
+INSERT INTO removed_crew_history (assignment_id, org_id, until)
+VALUES (md5('g033-r')::uuid, md5('g033-org')::uuid, CURRENT_DATE - 1);
+SQL
+
+# What a refused migration mustn't change
+db_shape() {
+  psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 --tuples-only --no-align -c \
+    "SELECT (SELECT count(*) FROM pg_class) || '/' || (SELECT count(*) FROM pg_proc) || '/' ||
+            (SELECT count(*) FROM pg_trigger) || '/' || (SELECT count(*) FROM pg_policy) || '/' ||
+            (SELECT count(*) FROM public.organizations)"
+}
+
+check_guard() {
+  local name="$1" seed="$2" migration="$3" expect before after output status=0
+  expect=$(sed -n 's/^-- expect: //p' <<<"$seed")
+  before=$(db_shape)
+  output=$({ echo 'BEGIN;'; printf '%s\n' "$seed"; printf "\\\\i '%s'\n" "$migration"; } \
+    | psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 --quiet 2>&1) || status=$?
+  after=$(db_shape)
+  if [[ "$status" -ne 0 && -n "$expect" && "$before" == "$after" ]] && grep -qF "ERROR:  $expect" <<<"$output"; then
+    echo "    $(basename "$migration") refuses $name"
+    return 0
+  fi
+  echo "ERROR: $(basename "$migration") didn't refuse $name and change nothing (psql exit $status):"
+  echo "$output"
+  echo "Before: $before"
+  echo "After:  $after"
+  exit 1
+}
 
 echo "==> Applying migrations..."
 for migration in "$REPO_ROOT"/migrations/*.sql; do
   if [[ "$(basename "$migration")" == 031_* ]]; then
     echo "    Adding the rows X-05 checks 031's clean-ups on"
     psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 --quiet <<<"$SEED_BEFORE_031"
+  fi
+  if [[ "$(basename "$migration")" == 033_* ]]; then
+    check_guard "two vessels in one organisation" "$GUARD_033_TWO_VESSELS" "$migration"
+    check_guard "a kept role that's still current" "$GUARD_033_OPEN_KEPT" "$migration"
   fi
   echo "    Applying: $(basename "$migration")"
   psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 -f "$migration"
@@ -2025,6 +2082,952 @@ SELECT 'R96_OK';
 SQL
 
 # ---------------------------------------------------------------------------
+# X-06 Fixture: only roles held while accepted count (033)
+#
+# A role that ended before the person accepted gives their managers nothing: not in the
+# vessel schedule, and not in what's kept when they're removed. That covers roles from
+# while an invite was pending, and from before a declined invite was sent again. Roles
+# that ran on or after the day they accepted count, and a role still running that day
+# counts in full. Someone who accepts and is removed on the same day (UTC) keeps nothing.
+# ---------------------------------------------------------------------------
+echo "==> Running X-06 fixture (only roles held while accepted count)..."
+
+run_fixture "X-06" X06_OK "only roles held while accepted count" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x06_failed (ord SERIAL, label TEXT, detail TEXT);
+
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x06-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+-- A rotation the person wrote themselves, p_written days ago
+CREATE FUNCTION pg_temp.rot(p TEXT, p_user TEXT, p_from INT, p_to INT, p_written INT) RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.as_user(p_user);
+  INSERT INTO public.rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected)
+  VALUES (pg_temp.id(p), pg_temp.id(p_user), CURRENT_DATE + p_from, CURRENT_DATE + p_to, 'onboard', 'crew_a', false);
+  PERFORM pg_temp.as_admin();
+  UPDATE public.rotation_audit SET created_at = now() - make_interval(days => p_written)
+   WHERE rotation_id = pg_temp.id(p);
+END $$;
+
+-- What the manager sees in the vessel schedule
+CREATE FUNCTION pg_temp.shown(p TEXT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE v_shown BOOLEAN;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_shown := EXISTS (SELECT 1 FROM public.get_vessel_rotations(pg_temp.id('v'), CURRENT_DATE - 400, CURRENT_DATE + 30)
+                      WHERE rotation_id = pg_temp.id(p));
+  PERFORM pg_temp.as_admin();
+  RETURN v_shown;
+END $$;
+
+-- Each case is recorded, not raised, so every case is reported
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X06OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X06OK' THEN
+      INSERT INTO x06_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+END $$;
+
+-- m manages the vessel. a and b were pending and f is pending. c and d accepted 60 days
+-- ago. e accepts today.
+DO $$
+DECLARE v_id UUID; v_version UUID; v_who TEXT;
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x06-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m', 'a', 'b', 'c', 'd', 'e', 'f']) n;
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org'), 'X06 Org', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('a'), 'crew', NULL),
+    (pg_temp.id('org'), pg_temp.id('b'), 'crew', NULL),
+    (pg_temp.id('org'), pg_temp.id('c'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('d'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('e'), 'crew', now()),
+    (pg_temp.id('org'), pg_temp.id('f'), 'crew', NULL);
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v'), pg_temp.id('org'), 'X06 Vessel');
+  INSERT INTO crew_positions (id, vessel_id, title)
+  SELECT pg_temp.id(n), pg_temp.id('v'), 'X06 ' || n FROM unnest(ARRAY['pa', 'pb', 'pc', 'pc2', 'pd', 'pe', 'pf']) n;
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date, end_date) VALUES
+    (pg_temp.id('role_a'), pg_temp.id('pa'), pg_temp.id('a'), CURRENT_DATE - 200, CURRENT_DATE - 100),
+    (pg_temp.id('role_b'), pg_temp.id('pb'), pg_temp.id('b'), CURRENT_DATE - 50, NULL),
+    (pg_temp.id('role_c_old'), pg_temp.id('pc'), pg_temp.id('c'), CURRENT_DATE - 200, CURRENT_DATE - 100),
+    (pg_temp.id('role_c'), pg_temp.id('pc2'), pg_temp.id('c'), CURRENT_DATE - 90, NULL),
+    (pg_temp.id('role_d'), pg_temp.id('pd'), pg_temp.id('d'), CURRENT_DATE - 100, CURRENT_DATE - 10),
+    (pg_temp.id('role_e'), pg_temp.id('pe'), pg_temp.id('e'), CURRENT_DATE - 50, NULL),
+    (pg_temp.id('role_f'), pg_temp.id('pf'), pg_temp.id('f'), CURRENT_DATE - 50, NULL);
+  PERFORM pg_temp.rot('rot_a', 'a', -150, -140, 160);
+  PERFORM pg_temp.rot('rot_b', 'b', -40, -30, 45);
+  PERFORM pg_temp.rot('rot_c_old', 'c', -150, -140, 160);
+  PERFORM pg_temp.rot('rot_c', 'c', -50, -40, 55);
+  PERFORM pg_temp.rot('rot_d', 'd', -30, -20, 25);
+  PERFORM pg_temp.rot('rot_e', 'e', -40, -30, 45);
+  PERFORM pg_temp.rot('rot_f', 'f', -40, -30, 45);
+
+  -- a and f accept today
+  FOREACH v_who IN ARRAY ARRAY['a', 'f'] LOOP
+    SELECT m.id, m.invite_version INTO v_id, v_version FROM org_memberships m
+     WHERE m.org_id = pg_temp.id('org') AND m.user_id = pg_temp.id(v_who);
+    PERFORM pg_temp.as_user(v_who);
+    PERFORM pg_temp.ok('accepting failed', public.respond_to_org_invite(v_id, v_version, true) = 'accepted');
+    PERFORM pg_temp.as_admin();
+  END LOOP;
+
+  -- b declines, which ends their role yesterday. m invites them again and they accept.
+  SELECT m.id, m.invite_version INTO v_id, v_version FROM org_memberships m
+   WHERE m.org_id = pg_temp.id('org') AND m.user_id = pg_temp.id('b');
+  PERFORM pg_temp.as_user('b');
+  PERFORM pg_temp.ok('declining failed', public.respond_to_org_invite(v_id, v_version, false) = 'declined');
+  PERFORM pg_temp.as_user('m');
+  INSERT INTO org_memberships (org_id, user_id, role) VALUES (pg_temp.id('org'), pg_temp.id('b'), 'crew');
+  PERFORM pg_temp.as_admin();
+  SELECT m.id, m.invite_version INTO v_id, v_version FROM org_memberships m
+   WHERE m.org_id = pg_temp.id('org') AND m.user_id = pg_temp.id('b');
+  PERFORM pg_temp.as_user('b');
+  PERFORM pg_temp.ok('accepting again failed', public.respond_to_org_invite(v_id, v_version, true) = 'accepted');
+
+  -- m removes c and e
+  PERFORM pg_temp.as_user('m');
+  DELETE FROM org_memberships WHERE org_id = pg_temp.id('org') AND user_id IN (pg_temp.id('c'), pg_temp.id('e'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('b''s role wasn''t ended when they declined',
+    (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_b')) = CURRENT_DATE - 1);
+END $$;
+
+SELECT pg_temp.expect('a role that ended before they accepted isn''t shown', $b$
+BEGIN
+  PERFORM pg_temp.ok('the rotation from while they were pending is shown', NOT pg_temp.shown('rot_a'));
+END $b$);
+
+SELECT pg_temp.expect('a role from before a declined invite isn''t shown after they accept again', $b$
+BEGIN
+  PERFORM pg_temp.ok('the rotation from before they declined is shown', NOT pg_temp.shown('rot_b'));
+END $b$);
+
+SELECT pg_temp.expect('a removed person''s role from before they accepted isn''t kept', $b$
+BEGIN
+  PERFORM pg_temp.ok('the rotation from before they accepted is shown', NOT pg_temp.shown('rot_c_old'));
+  PERFORM pg_temp.ok('the rotation from while they were accepted isn''t shown', pg_temp.shown('rot_c'));
+  PERFORM pg_temp.ok('what''s kept isn''t just the role from while they were accepted',
+    (SELECT array_agg(k.assignment_id) FROM removed_crew_history k
+       JOIN crew_assignments ca ON ca.id = k.assignment_id WHERE ca.user_id = pg_temp.id('c'))
+    = ARRAY[pg_temp.id('role_c')]);
+END $b$);
+
+SELECT pg_temp.expect('a role that ended after they accepted is still shown', $b$
+BEGIN
+  PERFORM pg_temp.ok('the rotation isn''t shown', pg_temp.shown('rot_d'));
+END $b$);
+
+SELECT pg_temp.expect('a role still running when they accept counts in full', $b$
+BEGIN
+  PERFORM pg_temp.ok('the rotation from before they accepted isn''t shown', pg_temp.shown('rot_f'));
+END $b$);
+
+SELECT pg_temp.expect('someone accepted and removed on the same day keeps nothing', $b$
+BEGIN
+  PERFORM pg_temp.ok('a role was kept', NOT EXISTS (
+    SELECT 1 FROM removed_crew_history WHERE assignment_id = pg_temp.id('role_e')));
+  PERFORM pg_temp.ok('their rotation is shown', NOT pg_temp.shown('rot_e'));
+END $b$);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x06_failed) THEN
+    RAISE EXCEPTION 'X-06 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x06_failed);
+  END IF;
+END $$;
+ROLLBACK;
+SELECT 'X06_OK';
+SQL
+
+# ---------------------------------------------------------------------------
+# X-07 Fixture: an ended role's end date only moves earlier (033)
+#
+# Once a role has ended, apps can't reopen it: its end date can stay or move earlier, and
+# anything else raises RT410. A current role can still be ended, moved or cleared, and an
+# ended role that isn't kept can still be deleted. Bringing someone back takes a new role.
+# The database's own functions and the service role aren't limited.
+# ---------------------------------------------------------------------------
+echo "==> Running X-07 fixture (ended roles can't be reopened)..."
+
+run_fixture "X-07" X07_OK "an ended role's end date only moves earlier" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x07_failed (ord SERIAL, label TEXT, detail TEXT);
+
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x07-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+-- The SQLSTATE a statement raises, or 'ok'
+CREATE FUNCTION pg_temp.code(p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE p_sql;
+  RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE;
+END $$;
+
+-- Sets a role's end date, and returns the SQLSTATE or the number of rows changed
+CREATE FUNCTION pg_temp.set_end(p_role TEXT, p_end DATE) RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE v_rows INT;
+BEGIN
+  UPDATE public.crew_assignments SET end_date = p_end WHERE id = pg_temp.id(p_role);
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  RETURN v_rows::text;
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE;
+END $$;
+
+CREATE FUNCTION pg_temp.end_of(p_role TEXT) RETURNS DATE LANGUAGE sql AS
+$$ SELECT end_date FROM public.crew_assignments WHERE id = pg_temp.id(p_role) $$;
+
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X07OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X07OK' THEN
+      INSERT INTO x07_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+END $$;
+
+-- m manages the vessel. e's role ended 5 days ago and f's is current. Both accepted 60
+-- days ago and are still members.
+DO $$
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x07-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m', 'e', 'f']) n;
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org'), 'X07 Org', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('e'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('f'), 'crew', now() - interval '60 days');
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v'), pg_temp.id('org'), 'X07 Vessel');
+  INSERT INTO crew_positions (id, vessel_id, title)
+  SELECT pg_temp.id(n), pg_temp.id('v'), 'X07 ' || n FROM unnest(ARRAY['pe', 'pe2', 'pf']) n;
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date, end_date) VALUES
+    (pg_temp.id('role_e'), pg_temp.id('pe'), pg_temp.id('e'), CURRENT_DATE - 50, CURRENT_DATE - 5),
+    (pg_temp.id('role_f'), pg_temp.id('pf'), pg_temp.id('f'), CURRENT_DATE - 20, NULL);
+END $$;
+
+SELECT pg_temp.expect('a manager can''t reopen an ended role', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.set_end('role_e', NULL);
+  PERFORM pg_temp.ok('clearing its end date gave ' || v, v = 'RT410');
+  v := pg_temp.set_end('role_e', CURRENT_DATE + 3);
+  PERFORM pg_temp.ok('moving its end date past today gave ' || v, v = 'RT410');
+  v := pg_temp.set_end('role_e', CURRENT_DATE - 2);
+  PERFORM pg_temp.ok('moving its end date later gave ' || v, v = 'RT410');
+  PERFORM pg_temp.ok('the manager has access again', NOT public.is_manager_of_user(pg_temp.id('e')));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('its end date changed', pg_temp.end_of('role_e') = CURRENT_DATE - 5);
+END $b$);
+
+SELECT pg_temp.expect('an ended role''s end date can move earlier', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.set_end('role_e', CURRENT_DATE - 5);
+  PERFORM pg_temp.ok('keeping its end date gave ' || v, v = '1');
+  v := pg_temp.set_end('role_e', CURRENT_DATE - 7);
+  PERFORM pg_temp.ok('moving its end date earlier gave ' || v, v = '1');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('its end date didn''t move', pg_temp.end_of('role_e') = CURRENT_DATE - 7);
+END $b$);
+
+SELECT pg_temp.expect('a current role can be ended, moved and cleared until it has ended', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.set_end('role_f', CURRENT_DATE + 30);
+  PERFORM pg_temp.ok('setting a future end date gave ' || v, v = '1');
+  v := pg_temp.set_end('role_f', NULL);
+  PERFORM pg_temp.ok('clearing a future end date gave ' || v, v = '1');
+  v := pg_temp.set_end('role_f', CURRENT_DATE);
+  PERFORM pg_temp.ok('ending it today gave ' || v, v = '1');
+  v := pg_temp.set_end('role_f', NULL);
+  PERFORM pg_temp.ok('clearing an end date of today gave ' || v, v = '1');
+  v := pg_temp.set_end('role_f', CURRENT_DATE - 1);
+  PERFORM pg_temp.ok('ending it yesterday gave ' || v, v = '1');
+  v := pg_temp.set_end('role_f', NULL);
+  PERFORM pg_temp.ok('reopening it once it had ended gave ' || v, v = 'RT410');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('its end date isn''t yesterday', pg_temp.end_of('role_f') = CURRENT_DATE - 1);
+END $b$);
+
+SELECT pg_temp.expect('an ended role that isn''t kept can be deleted', $b$
+DECLARE v_rows INT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  DELETE FROM crew_assignments WHERE id = pg_temp.id('role_e');
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  PERFORM pg_temp.ok('the role wasn''t deleted', v_rows = 1);
+END $b$);
+
+SELECT pg_temp.expect('a manager brings someone back with a new role', $b$
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  INSERT INTO crew_assignments (position_id, user_id, start_date)
+  VALUES (pg_temp.id('pe2'), pg_temp.id('e'), CURRENT_DATE);
+  PERFORM pg_temp.ok('the new role gives no access', public.is_manager_of_user(pg_temp.id('e')));
+END $b$);
+
+SELECT pg_temp.expect('the database and the service role aren''t limited', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_admin();
+  v := pg_temp.set_end('role_e', NULL);
+  PERFORM pg_temp.ok('the database owner reopening it gave ' || v, v = '1');
+  UPDATE crew_assignments SET end_date = CURRENT_DATE - 5 WHERE id = pg_temp.id('role_e');
+  PERFORM set_config('role', 'service_role', true);
+  v := pg_temp.set_end('role_e', CURRENT_DATE + 1);
+  PERFORM pg_temp.ok('the service role reopening it gave ' || v, v = '1');
+  PERFORM pg_temp.as_admin();
+END $b$);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x07_failed) THEN
+    RAISE EXCEPTION 'X-07 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x07_failed);
+  END IF;
+END $$;
+ROLLBACK;
+SELECT 'X07_OK';
+SQL
+
+# ---------------------------------------------------------------------------
+# X-08 Fixture: kept roles and their positions stay (033)
+#
+# A role kept after its person was removed (025, 030) can't be deleted or have its end
+# date changed through the API (RT412), and neither can its position be deleted. A
+# vessel's organisation and a position's vessel can't be changed through the API (42501).
+# Deleting the organisation or the person's account still removes everything, because
+# those deletes cascade as the database. The guard functions can't be called directly.
+# ---------------------------------------------------------------------------
+echo "==> Running X-08 fixture (kept roles and their positions stay)..."
+
+run_fixture "X-08" X08_OK "kept roles and their positions stay" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x08_failed (ord SERIAL, label TEXT, detail TEXT);
+
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x08-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+-- Runs a statement, and returns the SQLSTATE or the number of rows changed
+CREATE FUNCTION pg_temp.run(p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE v_rows INT;
+BEGIN
+  EXECUTE p_sql;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  RETURN v_rows::text;
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE;
+END $$;
+
+CREATE FUNCTION pg_temp.has(p_table TEXT, p TEXT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE v BOOLEAN;
+BEGIN
+  EXECUTE format('SELECT EXISTS (SELECT 1 FROM public.%I WHERE id = %L)', p_table, pg_temp.id(p)) INTO v;
+  RETURN v;
+END $$;
+
+CREATE FUNCTION pg_temp.kept(p TEXT) RETURNS BOOLEAN LANGUAGE sql AS
+$$ SELECT EXISTS (SELECT 1 FROM public.removed_crew_history WHERE assignment_id = pg_temp.id(p)) $$;
+
+CREATE FUNCTION pg_temp.shown(p TEXT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE v_shown BOOLEAN;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_shown := EXISTS (SELECT 1 FROM public.get_vessel_rotations(pg_temp.id('v'), CURRENT_DATE - 400, CURRENT_DATE + 30)
+                      WHERE rotation_id = pg_temp.id(p));
+  PERFORM pg_temp.as_admin();
+  RETURN v_shown;
+END $$;
+
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X08OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X08OK' THEN
+      INSERT INTO x08_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+END $$;
+
+-- m manages the vessel. g and k accepted 60 days ago; m removes g, whose role is kept. k
+-- is still a member, with an ended role in another position. m also manages org3, where
+-- t's role is kept.
+DO $$
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x08-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m', 'g', 'k', 't']) n;
+  INSERT INTO organizations (id, name, created_by) VALUES
+    (pg_temp.id('org'), 'X08 Org', pg_temp.id('m')),
+    (pg_temp.id('org3'), 'X08 Org Three', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('g'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('k'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org3'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org3'), pg_temp.id('t'), 'crew', now() - interval '60 days');
+  INSERT INTO vessels (id, org_id, name) VALUES
+    (pg_temp.id('v'), pg_temp.id('org'), 'X08 Vessel'),
+    (pg_temp.id('v3'), pg_temp.id('org3'), 'X08 Vessel Three');
+  INSERT INTO crew_positions (id, vessel_id, title) VALUES
+    (pg_temp.id('pos_g'), pg_temp.id('v'), 'X08 Deck'),
+    (pg_temp.id('pos_free'), pg_temp.id('v'), 'X08 Purser'),
+    (pg_temp.id('pos_t'), pg_temp.id('v3'), 'X08 Deck Three');
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date, end_date) VALUES
+    (pg_temp.id('role_g'), pg_temp.id('pos_g'), pg_temp.id('g'), CURRENT_DATE - 50, NULL),
+    (pg_temp.id('role_k'), pg_temp.id('pos_free'), pg_temp.id('k'), CURRENT_DATE - 50, CURRENT_DATE - 20),
+    (pg_temp.id('role_t'), pg_temp.id('pos_t'), pg_temp.id('t'), CURRENT_DATE - 50, NULL);
+
+  PERFORM pg_temp.as_user('g');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected)
+  VALUES (pg_temp.id('rot_g'), pg_temp.id('g'), CURRENT_DATE - 40, CURRENT_DATE - 30, 'onboard', 'crew_a', false);
+  PERFORM pg_temp.as_admin();
+  UPDATE rotation_audit SET created_at = now() - interval '45 days' WHERE rotation_id = pg_temp.id('rot_g');
+
+  PERFORM pg_temp.as_user('m');
+  DELETE FROM org_memberships WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('g');
+  DELETE FROM org_memberships WHERE org_id = pg_temp.id('org3') AND user_id = pg_temp.id('t');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the removed person''s role wasn''t kept', pg_temp.kept('role_g') AND pg_temp.kept('role_t'));
+END $$;
+
+SELECT pg_temp.expect('a kept role can''t be deleted or have its end date changed', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.run(format('DELETE FROM public.crew_assignments WHERE id = %L', pg_temp.id('role_g')));
+  PERFORM pg_temp.ok('deleting it gave ' || v, v = 'RT412');
+  v := pg_temp.run(format('UPDATE public.crew_assignments SET end_date = CURRENT_DATE - 5 WHERE id = %L', pg_temp.id('role_g')));
+  PERFORM pg_temp.ok('moving its end date earlier gave ' || v, v = 'RT412');
+  v := pg_temp.run(format('UPDATE public.crew_assignments SET end_date = CURRENT_DATE + 5 WHERE id = %L', pg_temp.id('role_g')));
+  PERFORM pg_temp.ok('moving its end date later gave ' || v, v = 'RT412');
+  v := pg_temp.run(format('UPDATE public.crew_assignments SET end_date = NULL WHERE id = %L', pg_temp.id('role_g')));
+  PERFORM pg_temp.ok('clearing its end date gave ' || v, v = 'RT412');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the role, what''s kept or the rotation is gone',
+    pg_temp.has('crew_assignments', 'role_g') AND pg_temp.kept('role_g') AND pg_temp.has('rotations', 'rot_g'));
+  PERFORM pg_temp.ok('its end date changed',
+    (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_g')) = CURRENT_DATE - 1);
+  PERFORM pg_temp.ok('the kept rotation isn''t shown', pg_temp.shown('rot_g'));
+END $b$);
+
+SELECT pg_temp.expect('a position with a kept role can''t be deleted', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.run(format('DELETE FROM public.crew_positions WHERE id = %L', pg_temp.id('pos_g')));
+  PERFORM pg_temp.ok('deleting it gave ' || v, v = 'RT412');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the position or what''s kept is gone',
+    pg_temp.has('crew_positions', 'pos_g') AND pg_temp.kept('role_g'));
+END $b$);
+
+SELECT pg_temp.expect('a position without kept roles can be deleted', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.run(format('DELETE FROM public.crew_positions WHERE id = %L', pg_temp.id('pos_free')));
+  PERFORM pg_temp.ok('deleting it gave ' || v, v = '1');
+END $b$);
+
+SELECT pg_temp.expect('a vessel or position can''t move to another organisation', $b$
+DECLARE v TEXT;
+BEGIN
+  -- m sets up a second organisation of their own
+  PERFORM pg_temp.as_user('m');
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org2'), 'X08 Org Two', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES (pg_temp.id('org2'), pg_temp.id('m'), 'manager', now());
+  v := pg_temp.run(format('UPDATE public.vessels SET org_id = %L WHERE id = %L', pg_temp.id('org2'), pg_temp.id('v')));
+  PERFORM pg_temp.ok('moving the vessel gave ' || v, v = '42501');
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v2'), pg_temp.id('org2'), 'X08 Vessel Two');
+  v := pg_temp.run(format('UPDATE public.crew_positions SET vessel_id = %L WHERE id = %L', pg_temp.id('v2'), pg_temp.id('pos_g')));
+  PERFORM pg_temp.ok('moving a position with a kept role gave ' || v, v = '42501');
+  v := pg_temp.run(format('UPDATE public.crew_positions SET vessel_id = %L WHERE id = %L', pg_temp.id('v2'), pg_temp.id('pos_free')));
+  PERFORM pg_temp.ok('moving another position gave ' || v, v = '42501');
+  v := pg_temp.run(format('UPDATE public.vessels SET name = ''X08 Renamed'' WHERE id = %L', pg_temp.id('v')));
+  PERFORM pg_temp.ok('renaming the vessel gave ' || v, v = '1');
+  v := pg_temp.run(format('UPDATE public.crew_positions SET title = ''X08 Renamed'' WHERE id = %L', pg_temp.id('pos_g')));
+  PERFORM pg_temp.ok('renaming the position gave ' || v, v = '1');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the vessel moved', (SELECT org_id FROM vessels WHERE id = pg_temp.id('v')) = pg_temp.id('org'));
+  PERFORM pg_temp.ok('the kept rotation isn''t shown', pg_temp.shown('rot_g'));
+END $b$);
+
+SELECT pg_temp.expect('deleting the person''s account removes what''s kept', $b$
+BEGIN
+  DELETE FROM auth.users WHERE id = pg_temp.id('g');
+  PERFORM pg_temp.ok('their role or what''s kept is still there',
+    NOT pg_temp.has('crew_assignments', 'role_g') AND NOT pg_temp.kept('role_g'));
+END $b$);
+
+SELECT pg_temp.expect('a manager deleting their organisation removes what''s kept', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.run(format('DELETE FROM public.organizations WHERE id = %L', pg_temp.id('org3')));
+  PERFORM pg_temp.ok('deleting the organisation gave ' || v, v = '1');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('its role or what''s kept is still there',
+    NOT pg_temp.has('crew_assignments', 'role_t') AND NOT pg_temp.kept('role_t'));
+END $b$);
+
+SELECT pg_temp.expect('the guards can''t be called directly', $b$
+BEGIN
+  PERFORM pg_temp.ok('a guard can be run by an app role', NOT EXISTS (
+    SELECT 1 FROM unnest(ARRAY['anon', 'authenticated', 'service_role']) r,
+                  unnest(ARRAY['public.guard_role_changes()', 'public.keep_vessel_and_position_owner()']) f
+     WHERE has_function_privilege(r, f, 'EXECUTE')));
+  PERFORM pg_temp.ok('has_kept_history isn''t for signed-in users only',
+    has_function_privilege('authenticated', 'public.has_kept_history(uuid, uuid)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.has_kept_history(uuid, uuid)', 'EXECUTE'));
+  PERFORM pg_temp.as_user('k');
+  PERFORM pg_temp.ok('someone who isn''t a manager learned a role is kept',
+    NOT public.has_kept_history(pg_temp.id('role_g'), pg_temp.id('pos_g')));
+  PERFORM pg_temp.as_admin();
+END $b$);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x08_failed) THEN
+    RAISE EXCEPTION 'X-08 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x08_failed);
+  END IF;
+END $$;
+ROLLBACK;
+SELECT 'X08_OK';
+SQL
+
+# ---------------------------------------------------------------------------
+# X-09 Fixture: one vessel per organisation (033)
+#
+# A unique index allows one vessel per organisation, and nobody deletes a vessel through
+# the API. A new organisation can still set up its vessel.
+# ---------------------------------------------------------------------------
+echo "==> Running X-09 fixture (one vessel per organisation)..."
+
+run_fixture "X-09" X09_OK "one vessel per organisation" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x09_failed (ord SERIAL, label TEXT, detail TEXT);
+
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x09-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+CREATE FUNCTION pg_temp.run(p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE v_rows INT;
+BEGIN
+  EXECUTE p_sql;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  RETURN v_rows::text;
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE;
+END $$;
+
+CREATE FUNCTION pg_temp.vessels(p_org TEXT) RETURNS INT LANGUAGE sql AS
+$$ SELECT count(*)::int FROM public.vessels WHERE org_id = pg_temp.id(p_org) $$;
+
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X09OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X09OK' THEN
+      INSERT INTO x09_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+END $$;
+
+-- m manages an organisation with a vessel. n has just signed up.
+DO $$
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x09-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m', 'n']) n;
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org'), 'X09 Org', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at)
+  VALUES (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days');
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v'), pg_temp.id('org'), 'X09 Vessel');
+END $$;
+
+SELECT pg_temp.expect('an organisation can''t have a second vessel', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.run(format('INSERT INTO public.vessels (org_id, name) VALUES (%L, ''X09 Second'')', pg_temp.id('org')));
+  PERFORM pg_temp.ok('adding a second vessel gave ' || v, v = '23505');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the organisation doesn''t have one vessel', pg_temp.vessels('org') = 1);
+END $b$);
+
+SELECT pg_temp.expect('a manager can''t delete the vessel', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.run(format('DELETE FROM public.vessels WHERE id = %L', pg_temp.id('v')));
+  PERFORM pg_temp.ok('deleting the vessel gave ' || v, v = '0');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the vessel is gone', pg_temp.vessels('org') = 1);
+END $b$);
+
+SELECT pg_temp.expect('a new organisation can set up its vessel', $b$
+BEGIN
+  PERFORM pg_temp.as_user('n');
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org_n'), 'X09 New Org', pg_temp.id('n'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES (pg_temp.id('org_n'), pg_temp.id('n'), 'manager', now());
+  INSERT INTO vessels (org_id, name) VALUES (pg_temp.id('org_n'), 'X09 New Vessel');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the new organisation doesn''t have its vessel', pg_temp.vessels('org_n') = 1);
+END $b$);
+
+SELECT pg_temp.expect('the database allows one vessel per organisation', $b$
+BEGIN
+  PERFORM pg_temp.ok('there''s no unique index on vessels(org_id) alone', EXISTS (
+    SELECT 1 FROM pg_index i
+     WHERE i.indrelid = 'public.vessels'::regclass AND i.indisunique AND i.indpred IS NULL
+       AND i.indnatts = 1 AND i.indkey[0] = (
+         SELECT attnum FROM pg_attribute WHERE attrelid = 'public.vessels'::regclass AND attname = 'org_id')));
+END $b$);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x09_failed) THEN
+    RAISE EXCEPTION 'X-09 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x09_failed);
+  END IF;
+END $$;
+ROLLBACK;
+SELECT 'X09_OK';
+SQL
+
+# ---------------------------------------------------------------------------
+# X-10 Fixture: Reassign ends the old role and adds the new one in one step (033)
+#
+# manager_reassign_role ends every open role the person has in the organisation the day
+# before the new start (or replaces one that wouldn't have started by then), then adds the
+# new role. Rotations aren't touched. RT409 means the role has changed, isn't the
+# caller's to change, or they already hold that position; 42501 means the new position
+# is in another organisation. Signed-in users can call it, and anon can't.
+# ---------------------------------------------------------------------------
+echo "==> Running X-10 fixture (Reassign in one step)..."
+
+run_fixture "X-10" X10_OK "Reassign ends the old role and adds the new one in one step" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x10_failed (ord SERIAL, label TEXT, detail TEXT);
+
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x10-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+-- Reassign as the current user: the new role's id, or the SQLSTATE it raised
+CREATE FUNCTION pg_temp.reassign(p_role UUID, p_position UUID, p_start DATE) RETURNS TEXT LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN public.manager_reassign_role(p_role, p_position, p_start)::text;
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE;
+END $$;
+
+-- A person's roles and rotations, read as the database owner
+CREATE FUNCTION pg_temp.roles(p_user TEXT) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT jsonb_agg(jsonb_build_object('id', id, 'position', position_id, 'start', start_date, 'end', end_date)
+                   ORDER BY start_date, id)
+    FROM public.crew_assignments WHERE user_id = pg_temp.id(p_user)
+$$;
+
+CREATE FUNCTION pg_temp.open_roles(p_user TEXT) RETURNS UUID[] LANGUAGE sql AS $$
+  SELECT array_agg(id ORDER BY id) FROM public.crew_assignments
+   WHERE user_id = pg_temp.id(p_user) AND end_date IS NULL
+$$;
+
+CREATE FUNCTION pg_temp.rotations(p_user TEXT) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM public.rotations r WHERE user_id = pg_temp.id(p_user)
+$$;
+
+-- The partner position that saves check against, as m sees it
+CREATE FUNCTION pg_temp.pair(p_user TEXT) RETURNS UUID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('m'))::text, true);
+  RETURN public.managed_rotation_pair(pg_temp.id(p_user));
+END $$;
+
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X10OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X10OK' THEN
+      INSERT INTO x10_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+END $$;
+
+-- m manages org and is aboard. m2 manages org2, and m3 manages both. h, h2 and cr
+-- accepted in org; h also in org2. pn is pending. Positions pN pair with qN. h2 has two
+-- open roles, as older app versions could leave.
+DO $$
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x10-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m', 'm2', 'm3', 'h', 'h2', 'cr', 'pn']) n;
+  INSERT INTO organizations (id, name, created_by) VALUES
+    (pg_temp.id('org'), 'X10 Org', pg_temp.id('m')),
+    (pg_temp.id('org2'), 'X10 Org Two', pg_temp.id('m2'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('m3'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('h'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('h2'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('cr'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('pn'), 'crew', NULL),
+    (pg_temp.id('org2'), pg_temp.id('m2'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org2'), pg_temp.id('m3'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org2'), pg_temp.id('h'), 'crew', now() - interval '60 days');
+  INSERT INTO vessels (id, org_id, name) VALUES
+    (pg_temp.id('v'), pg_temp.id('org'), 'X10 Vessel'),
+    (pg_temp.id('v2'), pg_temp.id('org2'), 'X10 Vessel Two');
+  INSERT INTO crew_positions (id, vessel_id, title)
+  SELECT pg_temp.id(n), pg_temp.id('v'), 'X10 ' || n FROM unnest(ARRAY['p1', 'p2', 'p3', 'q1', 'q2', 'q3']) n;
+  INSERT INTO crew_positions (id, vessel_id, title) VALUES (pg_temp.id('x1'), pg_temp.id('v2'), 'X10 Other');
+  UPDATE crew_positions SET rotation_pair_id = pg_temp.id('q' || right(title, 1)) WHERE title IN ('X10 p1', 'X10 p2', 'X10 p3');
+  UPDATE crew_positions SET rotation_pair_id = pg_temp.id('p' || right(title, 1)) WHERE title IN ('X10 q1', 'X10 q2', 'X10 q3');
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date) VALUES
+    (pg_temp.id('role_h'), pg_temp.id('p1'), pg_temp.id('h'), CURRENT_DATE - 40),
+    (pg_temp.id('role_h2a'), pg_temp.id('p1'), pg_temp.id('h2'), CURRENT_DATE - 40),
+    (pg_temp.id('role_h2b'), pg_temp.id('p2'), pg_temp.id('h2'), CURRENT_DATE - 10),
+    (pg_temp.id('role_cr'), pg_temp.id('q1'), pg_temp.id('cr'), CURRENT_DATE - 30),
+    (pg_temp.id('role_m'), pg_temp.id('q2'), pg_temp.id('m'), CURRENT_DATE - 30),
+    (pg_temp.id('role_pn'), pg_temp.id('p3'), pg_temp.id('pn'), CURRENT_DATE - 5);
+
+  -- A day m scheduled for h that needs acknowledging
+  PERFORM pg_temp.as_user('m');
+  PERFORM public.manager_upsert_rotation(p_user_id => pg_temp.id('h'), p_start_date => CURRENT_DATE + 5,
+    p_end_date => CURRENT_DATE + 10, p_rotation_type => 'onboard', p_crew_member => 'crew_a', p_requires_ack => true);
+  PERFORM pg_temp.as_admin();
+END $$;
+
+SELECT pg_temp.expect('Reassign ends the old role the day before and adds the new one', $b$
+DECLARE v_rotations JSONB := pg_temp.rotations('h'); v_new TEXT; v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_new := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p2'), CURRENT_DATE);
+  PERFORM pg_temp.ok('Reassign gave ' || v_new, length(v_new) = 36);
+  PERFORM pg_temp.ok('the manager lost access', public.is_manager_of_user(pg_temp.id('h')));
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p2'), CURRENT_DATE);
+  PERFORM pg_temp.ok('the same Reassign again gave ' || v, v = 'RT409');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the old role didn''t end the day before',
+    (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_h')) = CURRENT_DATE - 1);
+  PERFORM pg_temp.ok('the new role isn''t their only open role', pg_temp.open_roles('h') = ARRAY[v_new::uuid]);
+  PERFORM pg_temp.ok('the new role isn''t in the new position from the new start',
+    (SELECT position_id = pg_temp.id('p2') AND start_date = CURRENT_DATE FROM crew_assignments WHERE id = v_new::uuid));
+  PERFORM pg_temp.ok('their rotations changed', pg_temp.rotations('h') = v_rotations);
+END $b$);
+
+SELECT pg_temp.expect('Reassign from on or before the old start replaces the old role', $b$
+DECLARE v_new TEXT; v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_new := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p2'), CURRENT_DATE - 40);
+  PERFORM pg_temp.ok('Reassign gave ' || v_new, length(v_new) = 36);
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p2'), CURRENT_DATE - 40);
+  PERFORM pg_temp.ok('the same Reassign again gave ' || v, v = 'RT409');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the old role is still there', NOT EXISTS (SELECT 1 FROM crew_assignments WHERE id = pg_temp.id('role_h')));
+  PERFORM pg_temp.ok('the new role isn''t their only role',
+    pg_temp.roles('h') = jsonb_build_array(jsonb_build_object('id', v_new::uuid, 'position', pg_temp.id('p2'),
+                                                              'start', CURRENT_DATE - 40, 'end', NULL)));
+END $b$);
+
+SELECT pg_temp.expect('Reassign to a position they already hold changes nothing', $b$
+DECLARE v_roles JSONB; v TEXT;
+BEGIN
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date)
+  VALUES (pg_temp.id('role_h_p2'), pg_temp.id('p2'), pg_temp.id('h'), CURRENT_DATE - 10);
+  v_roles := pg_temp.roles('h');
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p2'), CURRENT_DATE);
+  PERFORM pg_temp.ok('Reassign to a position they hold gave ' || v, v = 'RT409');
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p1'), CURRENT_DATE);
+  PERFORM pg_temp.ok('Reassign to the same position gave ' || v, v = 'RT409');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('their roles changed', pg_temp.roles('h') = v_roles);
+END $b$);
+
+SELECT pg_temp.expect('Reassign ends every open role, so partner checks follow the new one', $b$
+DECLARE v_new TEXT;
+BEGIN
+  PERFORM pg_temp.ok('the partner position wasn''t the oldest role''s to start with', pg_temp.pair('h2') = pg_temp.id('q1'));
+  PERFORM pg_temp.as_user('m');
+  v_new := pg_temp.reassign(pg_temp.id('role_h2b'), pg_temp.id('p3'), CURRENT_DATE);
+  PERFORM pg_temp.ok('Reassign gave ' || v_new, length(v_new) = 36);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('both old roles didn''t end the day before',
+    (SELECT count(*) = 2 AND bool_and(end_date = CURRENT_DATE - 1) FROM crew_assignments
+      WHERE id IN (pg_temp.id('role_h2a'), pg_temp.id('role_h2b'))));
+  PERFORM pg_temp.ok('the new role isn''t their only open role', pg_temp.open_roles('h2') = ARRAY[v_new::uuid]);
+  PERFORM pg_temp.ok('the partner position isn''t the new role''s', pg_temp.pair('h2') = pg_temp.id('q3'));
+END $b$);
+
+SELECT pg_temp.expect('only the role''s managers can reassign it, within their organisation', $b$
+DECLARE v_roles JSONB := pg_temp.roles('h'); v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m2');
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('x1'), CURRENT_DATE);
+  PERFORM pg_temp.ok('another organisation''s manager got ' || v, v = 'RT409');
+  PERFORM pg_temp.as_user('cr');
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p2'), CURRENT_DATE);
+  PERFORM pg_temp.ok('crew got ' || v, v = 'RT409');
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.reassign(gen_random_uuid(), pg_temp.id('p2'), CURRENT_DATE);
+  PERFORM pg_temp.ok('a made-up role got ' || v, v = 'RT409');
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('x1'), CURRENT_DATE);
+  PERFORM pg_temp.ok('a position in an organisation they don''t manage got ' || v, v = '42501');
+  v := pg_temp.reassign(pg_temp.id('role_h'), NULL, CURRENT_DATE);
+  PERFORM pg_temp.ok('no position got ' || v, v = '22004');
+  PERFORM pg_temp.as_user('m3');
+  v := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('x1'), CURRENT_DATE);
+  PERFORM pg_temp.ok('a position in their other organisation got ' || v, v = '42501');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('their roles changed', pg_temp.roles('h') = v_roles);
+  PERFORM pg_temp.ok('signed-in users can''t run Reassign, or anon can',
+    has_function_privilege('authenticated', 'public.manager_reassign_role(uuid, uuid, date)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.manager_reassign_role(uuid, uuid, date)', 'EXECUTE'));
+END $b$);
+
+SELECT pg_temp.expect('a future Reassign keeps the old role until the day before', $b$
+DECLARE v_new TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_new := pg_temp.reassign(pg_temp.id('role_h'), pg_temp.id('p2'), CURRENT_DATE + 10);
+  PERFORM pg_temp.ok('Reassign gave ' || v_new, length(v_new) = 36);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the old role doesn''t end the day before',
+    (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_h')) = CURRENT_DATE + 9);
+  PERFORM pg_temp.ok('the new role doesn''t start then',
+    (SELECT start_date FROM crew_assignments WHERE id = v_new::uuid) = CURRENT_DATE + 10);
+  PERFORM pg_temp.ok('the partner position isn''t still the old role''s', pg_temp.pair('h') = pg_temp.id('q1'));
+END $b$);
+
+SELECT pg_temp.expect('managers can reassign themselves, and pending people can be reassigned', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.reassign(pg_temp.id('role_m'), pg_temp.id('q3'), CURRENT_DATE);
+  PERFORM pg_temp.ok('reassigning themselves gave ' || v, length(v) = 36);
+  v := pg_temp.reassign(pg_temp.id('role_pn'), pg_temp.id('p2'), CURRENT_DATE);
+  PERFORM pg_temp.ok('reassigning someone pending gave ' || v, length(v) = 36);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the pending person''s old role didn''t end the day before',
+    (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_pn')) = CURRENT_DATE - 1);
+END $b$);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x10_failed) THEN
+    RAISE EXCEPTION 'X-10 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x10_failed);
+  END IF;
+END $$;
+ROLLBACK;
+SELECT 'X10_OK';
+SQL
+
+# ---------------------------------------------------------------------------
 # SEC-01 Assertion: No SECURITY DEFINER function may be anon-executable
 #
 # Guards against the regression class where CREATE OR REPLACE FUNCTION in a
@@ -2073,4 +3076,4 @@ if [[ ${#FAILED[@]} -gt 0 ]]; then
 fi
 
 echo ""
-echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01, X-02, X-03, X-04, X-05, R9-6 and SEC-01 checks passed."
+echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01 to X-10, R9-6 and SEC-01 checks passed."
