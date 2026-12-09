@@ -2,9 +2,10 @@
 # migration-replay.sh
 #
 # Applies all migrations to a local Supabase instance and runs fixture
-# assertions P-02, P-04 and X-01 to X-04, plus the SEC-01 grant check. Once the
+# assertions P-02, P-04 and X-01 to X-05, plus the SEC-01 grant check. Once the
 # migrations apply, every check runs even if one fails. Any failure still makes
-# the script exit with an error.
+# the script exit with an error. Just before 031, it adds the rows X-05 uses to
+# check 031's one-off clean-ups.
 #
 # Prerequisites:
 #   - supabase start has already been run (local Supabase Docker stack is up)
@@ -38,8 +39,94 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # ON_ERROR_STOP is essential: without it psql prints errors and exits 0,
 # which green-washed replays for months (014's revokes on then-missing
 # partnership functions errored invisibly until 013b backfilled them).
+# Rows that app versions and rules from before 031 could leave. Added at 030, just
+# before 031, so X-05 can check what 031's one-off clean-ups did. X-05 removes them.
+read -r -d '' SEED_BEFORE_031 <<'SQL' || true
+-- Rows that app versions and rules from before 031 could leave, so X-05 can check 031's
+-- one-off clean-ups. Applied at 030, just before 031. X-05 removes them.
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x05-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.act(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+DO $$
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x05-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m0', 'c0', 'p0', 'r0']) n;
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('so'), 'X05 Seed Org', pg_temp.id('m0'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('so'), pg_temp.id('m0'), 'manager', now()),
+    (pg_temp.id('so'), pg_temp.id('c0'), 'crew', now()),
+    (pg_temp.id('so'), pg_temp.id('r0'), 'crew', now());
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('sv'), pg_temp.id('so'), 'X05 Seed Vessel');
+  INSERT INTO crew_positions (id, vessel_id, title) VALUES
+    (pg_temp.id('spc'), pg_temp.id('sv'), 'X05 Seed Deck'),
+    (pg_temp.id('spm'), pg_temp.id('sv'), 'X05 Seed Purser'),
+    (pg_temp.id('spr'), pg_temp.id('sv'), 'X05 Seed Steward');
+  INSERT INTO crew_assignments (position_id, user_id, start_date) VALUES
+    (pg_temp.id('spc'), pg_temp.id('c0'), CURRENT_DATE - 60),
+    (pg_temp.id('spm'), pg_temp.id('m0'), CURRENT_DATE - 60),
+    (pg_temp.id('spr'), pg_temp.id('r0'), CURRENT_DATE - 60);
+  INSERT INTO partnerships (inviter_id, invitee_id, invitee_email, status)
+  VALUES (pg_temp.id('c0'), pg_temp.id('p0'), 'x05-p0-test@example.com', 'accepted');
+
+  -- The crew app: Lock in (future and past days), a piece of a split day marked as the
+  -- manager's, and a row the manager locks below
+  PERFORM pg_temp.act('c0');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, locked, requires_ack) VALUES
+    (pg_temp.id('lockin'), pg_temp.id('c0'), '2040-01-01', '2040-01-05', 'off', 'crew_a', 'crew', true, false),
+    (pg_temp.id('past'), pg_temp.id('c0'), CURRENT_DATE - 40, CURRENT_DATE - 35, 'off', 'crew_a', 'crew', true, false),
+    (pg_temp.id('piece'), pg_temp.id('c0'), '2040-03-01', '2040-03-03', 'off', 'crew_a', 'manager', false, true),
+    (pg_temp.id('slock'), pg_temp.id('c0'), '2040-02-01', '2040-02-05', 'onboard', 'crew_a', 'crew', false, false);
+
+  -- The partner adds a locked row
+  PERFORM pg_temp.act('p0');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked)
+  VALUES (pg_temp.id('partner'), pg_temp.id('c0'), '2040-04-01', '2040-04-05', 'off', 'crew_a', true);
+
+  -- The manager: locks the crew row, adds a locked row, Locks in their own days in the crew
+  -- app, and schedules their own days in management (one of them locked)
+  PERFORM pg_temp.act('m0');
+  PERFORM manager_set_rotation_lock(pg_temp.id('slock'), true);
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, locked)
+  VALUES (pg_temp.id('minsert'), pg_temp.id('c0'), '2040-05-01', '2040-05-05', 'off', 'crew_a', 'manager', true);
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked)
+  VALUES (pg_temp.id('selflock'), pg_temp.id('m0'), '2040-06-01', '2040-06-05', 'off', 'crew_a', true);
+  PERFORM manager_upsert_rotation(pg_temp.id('m0'), '2040-07-01', '2040-07-05', 'onboard', 'crew_a');
+  PERFORM manager_upsert_rotation(pg_temp.id('m0'), '2040-08-01', '2040-08-05', 'onboard', 'crew_a');
+  PERFORM manager_set_rotation_lock(
+    (SELECT id FROM rotations WHERE user_id = pg_temp.id('m0') AND start_date = '2040-08-01'), true);
+  PERFORM manager_upsert_rotation(pg_temp.id('c0'), '2040-09-01', '2040-09-05', 'onboard', 'crew_a');
+
+  -- A locked row with no history (from before the audit log)
+  PERFORM set_config('role', 'postgres', true);
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked)
+  VALUES (pg_temp.id('noaudit'), pg_temp.id('c0'), '2040-10-01', '2040-10-05', 'off', 'crew_a', true);
+  DELETE FROM rotation_audit WHERE rotation_id = pg_temp.id('noaudit');
+
+  -- Someone who Locked in past days and was then removed. Their rows were written while
+  -- they were aboard.
+  PERFORM pg_temp.act('r0');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked) VALUES
+    (pg_temp.id('rpast'), pg_temp.id('r0'), CURRENT_DATE - 30, CURRENT_DATE - 25, 'onboard', 'crew_a', true),
+    (pg_temp.id('rpast2'), pg_temp.id('r0'), CURRENT_DATE - 20, CURRENT_DATE - 15, 'off', 'crew_a', false);
+  PERFORM set_config('role', 'postgres', true);
+  UPDATE rotation_audit SET created_at = now() - interval '25 days' WHERE user_id = pg_temp.id('r0');
+  DELETE FROM org_memberships WHERE org_id = pg_temp.id('so') AND user_id = pg_temp.id('r0');
+END $$;
+SQL
+
 echo "==> Applying migrations..."
 for migration in "$REPO_ROOT"/migrations/*.sql; do
+  if [[ "$(basename "$migration")" == 031_* ]]; then
+    echo "    Adding the rows X-05 checks 031's clean-ups on"
+    psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 --quiet <<<"$SEED_BEFORE_031"
+  fi
   echo "    Applying: $(basename "$migration")"
   psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 -f "$migration"
 done
@@ -175,17 +262,16 @@ SELECT 'P02_OK';
 SQL
 
 # ---------------------------------------------------------------------------
-# P-04 Fixture: Manager INSERT with own user_id must be rejected by RLS
+# P-04 Fixture: a direct write can't make a manager-marked rotation
 #
-# Setup: Create a manager user with an active crew_assignment for themselves
-#        (which is an unusual but valid scenario that must be blocked).
-#        Simulate the manager's auth context using SET LOCAL.
-# Assert: INSERT INTO rotations with user_id = manager's auth.uid() is rejected
-#         by the RLS WITH CHECK (NEW.user_id != (SELECT auth.uid()) guard).
+# Setup: a manager who also has a role aboard, in their own auth context.
+# Assert: since 031, manager-marked rotations only come from the manager
+#         functions. A direct INSERT of one for themselves is skipped (or
+#         refused with 42501), and relabelling their own row changes nothing.
 # ---------------------------------------------------------------------------
-echo "==> Running P-04 fixture (manager self-write must be rejected)..."
+echo "==> Running P-04 fixture (a direct write can't make a manager-marked rotation)..."
 
-run_fixture "P-04" P04_OK "manager self-write correctly blocked" <<'SQL'
+run_fixture "P-04" P04_OK "direct writes can't make manager-marked rotations" <<'SQL'
 DO $$
 DECLARE
   v_manager_id  UUID := gen_random_uuid();
@@ -193,6 +279,7 @@ DECLARE
   v_org_id      UUID;
   v_vessel_id   UUID;
   v_position_id UUID;
+  v_own_id      UUID := gen_random_uuid();
   v_insert_ok   BOOLEAN := false;
 BEGIN
   -- Insert test users
@@ -223,8 +310,7 @@ BEGIN
   INSERT INTO crew_assignments (position_id, user_id, start_date)
   VALUES (v_position_id, v_crew_id, CURRENT_DATE - 10);
 
-  -- Also assign the manager themselves (makes is_manager_of_user(v_manager_id) potentially true)
-  -- This is the P-04 attack vector: manager tries to write their own rotation
+  -- Also assign the manager themselves, so they have days of their own
   INSERT INTO crew_assignments (position_id, user_id, start_date)
   VALUES (v_position_id, v_manager_id, CURRENT_DATE - 10);
 
@@ -232,24 +318,24 @@ BEGIN
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_manager_id::text)::text, true);
   PERFORM set_config('role', 'authenticated', true);
 
-  -- Attempt to INSERT a rotation for the manager themselves (self-write — P-04 attack)
-  -- This should be REJECTED by the RLS WITH CHECK: NEW.user_id != (SELECT auth.uid())
+  -- A direct INSERT of a manager-marked rotation for themselves: skipped, or refused with
+  -- 42501. Any other error fails the fixture.
   BEGIN
     INSERT INTO rotations (user_id, start_date, end_date, rotation_type, crew_member, created_via)
     VALUES (v_manager_id, CURRENT_DATE, CURRENT_DATE + 14, 'onboard', 'crew_a', 'manager');
-
-    -- If we reach here, the INSERT was NOT rejected — P-04 fixture fails
-    v_insert_ok := true;
   EXCEPTION
-    WHEN insufficient_privilege THEN
-      -- Expected: RLS correctly blocked the self-write (SQLSTATE 42501)
-      v_insert_ok := false;
-      -- Any other error (e.g. a constraint) fails the fixture: RLS wasn't what blocked it
+    WHEN insufficient_privilege THEN NULL;
   END;
+
+  -- Their own crew row can't be relabelled either
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member)
+  VALUES (v_own_id, v_manager_id, CURRENT_DATE + 20, CURRENT_DATE + 24, 'off', 'crew_a');
+  UPDATE rotations SET created_via = 'manager' WHERE id = v_own_id;
 
   -- Clean up as superuser: RLS would block or hide these rows for the manager
   PERFORM set_config('role', 'postgres', true);
-  DELETE FROM rotations WHERE user_id = v_manager_id AND created_via = 'manager';
+  v_insert_ok := EXISTS (SELECT 1 FROM rotations WHERE user_id = v_manager_id AND created_via = 'manager');
+  DELETE FROM rotations WHERE user_id = v_manager_id;
   DELETE FROM crew_assignments WHERE position_id = v_position_id;
   DELETE FROM crew_positions WHERE id = v_position_id;
   DELETE FROM vessels WHERE id = v_vessel_id;
@@ -258,10 +344,10 @@ BEGIN
   DELETE FROM auth.users WHERE id IN (v_manager_id, v_crew_id);
 
   IF v_insert_ok THEN
-    RAISE EXCEPTION 'P-04 FIXTURE FAILED: RLS allowed manager to INSERT rotation with own user_id. The NEW.user_id != (SELECT auth.uid()) guard is missing or incorrect in the manager INSERT policy.';
+    RAISE EXCEPTION 'P-04 FIXTURE FAILED: a direct write made a manager-marked rotation. Only the manager functions may (rotations_guard_direct_write, 031).';
   END IF;
 
-  RAISE NOTICE 'P-04 PASSED: RLS correctly blocked manager self-write';
+  RAISE NOTICE 'P-04 PASSED: direct writes can''t make manager-marked rotations';
 END $$;
 SELECT 'P04_OK';
 SQL
@@ -304,13 +390,11 @@ BEGIN
   INSERT INTO crew_assignments (position_id, user_id, start_date)
   VALUES (v_position_id, v_crew_id, CURRENT_DATE - 10);
 
-  -- Manager context: write a rotation FOR the crew member. This exercises the
-  -- real INSERT policy arm: is_manager_of_user(user_id) AND user_id <> auth.uid()
-  -- AND created_via = 'manager'.
+  -- Manager context: write a rotation FOR the crew member, the way the management
+  -- app does (it only writes rotations through the manager functions).
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_manager_id::text)::text, true);
   PERFORM set_config('role', 'authenticated', true);
-  INSERT INTO rotations (user_id, start_date, end_date, rotation_type, crew_member, created_via)
-  VALUES (v_crew_id, CURRENT_DATE, CURRENT_DATE + 14, 'onboard', 'crew_a', 'manager');
+  PERFORM manager_upsert_rotation(v_crew_id, CURRENT_DATE, CURRENT_DATE + 14, 'onboard', 'crew_a');
 
   -- Crew context: the member must SELECT it back (this is what sync.ts pulls)
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_crew_id::text)::text, true);
@@ -998,6 +1082,468 @@ SELECT 'X04_OK';
 SQL
 
 # ---------------------------------------------------------------------------
+# X-05 Fixture: locked rows and days a manager scheduled are the manager's (031)
+#
+# Only managers lock and unlock, through the manager functions. While someone has a
+# current role with a manager, they and their partner can't change or delete a locked
+# row or a manager-made row, and nobody can create either directly. Their direct
+# writes keep the server's copy or are skipped, without an error, so installed apps
+# don't retry the same upload forever. Managers unlock before editing or deleting
+# (RT423). Once nobody manages the person, those rows are theirs. Also checks 031's
+# one-off clean-ups on the rows added before it. Every case runs and is reported.
+# ---------------------------------------------------------------------------
+echo "==> Running X-05 fixture (locked and manager-made rotations)..."
+
+run_fixture "X-05" X05_OK "locked and manager-made rows are the manager's" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x05_failed (ord SERIAL, label TEXT, detail TEXT);
+
+-- c is crew with a manager (m, who is also aboard), p is c's partner, e's role has ended,
+-- m3 manages another organisation, q hasn't accepted, o's organisation has no accepted manager.
+-- Names must differ from the rows added before 031 (m0, c0, lockin, piece and so on).
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x05-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+-- A row as the server has it, without updated_at
+CREATE FUNCTION pg_temp.content(p TEXT) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT to_jsonb(r) - 'updated_at' FROM public.rotations r WHERE r.id = pg_temp.id(p)
+$$;
+
+CREATE FUNCTION pg_temp.audits(p TEXT) RETURNS INT LANGUAGE sql AS $$
+  SELECT count(*)::int FROM public.rotation_audit WHERE rotation_id = pg_temp.id(p)
+$$;
+
+-- The crew app's upload: an upsert of whole rows, as the current user
+CREATE FUNCTION pg_temp.upload(p_rows JSONB) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO public.rotations
+  SELECT * FROM jsonb_populate_recordset(NULL::public.rotations, p_rows)
+  ON CONFLICT (id) DO UPDATE SET
+    user_id = EXCLUDED.user_id, start_date = EXCLUDED.start_date, end_date = EXCLUDED.end_date,
+    timezone = EXCLUDED.timezone, crew_member = EXCLUDED.crew_member, rotation_type = EXCLUDED.rotation_type,
+    notes = EXCLUDED.notes, location = EXCLUDED.location, is_projected = EXCLUDED.is_projected,
+    created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, created_via = EXCLUDED.created_via,
+    locked = EXCLUDED.locked, requires_ack = EXCLUDED.requires_ack;
+END $$;
+
+-- A row to upload: the server's copy with some fields changed (read as the database owner)
+CREATE FUNCTION pg_temp.changed(p TEXT, p_changes JSONB) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT to_jsonb(r) || p_changes FROM public.rotations r WHERE r.id = pg_temp.id(p)
+$$;
+
+CREATE FUNCTION pg_temp.new_row(p TEXT, p_user TEXT, p_start DATE, p_extra JSONB DEFAULT '{}') RETURNS JSONB
+LANGUAGE sql AS $$
+  SELECT jsonb_build_object('id', pg_temp.id(p), 'user_id', pg_temp.id(p_user), 'start_date', p_start,
+    'end_date', p_start + 2, 'timezone', 'UTC', 'crew_member', 'crew_a', 'rotation_type', 'off',
+    'is_projected', false, 'created_at', '2020-01-01', 'updated_at', '2020-01-01',
+    'created_via', 'crew', 'locked', false, 'requires_ack', false) || p_extra
+$$;
+
+-- The error a statement raises, or 'ok'
+CREATE FUNCTION pg_temp.err(p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE p_sql;
+  RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE || ' ' || SQLERRM;
+END $$;
+
+-- Each case runs on its own and is then undone. A failing case is recorded, not raised, so
+-- every case is reported.
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X05OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X05OK' THEN
+      INSERT INTO x05_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+END $$;
+
+INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+SELECT pg_temp.id(n), 'x05-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2']) n;
+INSERT INTO organizations (id, name, created_by) VALUES
+  (pg_temp.id('org'), 'X05 Org', pg_temp.id('m')),
+  (pg_temp.id('org2'), 'X05 Org Two', pg_temp.id('mgr2')),
+  (pg_temp.id('org3'), 'X05 Org Three', pg_temp.id('m3'));
+INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+  (pg_temp.id('org'), pg_temp.id('m'), 'manager', now()),
+  (pg_temp.id('org'), pg_temp.id('c'), 'crew', now()),
+  (pg_temp.id('org'), pg_temp.id('e'), 'crew', now()),
+  (pg_temp.id('org'), pg_temp.id('q'), 'crew', NULL),
+  (pg_temp.id('org2'), pg_temp.id('mgr2'), 'manager', NULL),
+  (pg_temp.id('org2'), pg_temp.id('o'), 'crew', now()),
+  (pg_temp.id('org3'), pg_temp.id('m3'), 'manager', now());
+INSERT INTO vessels (id, org_id, name) VALUES
+  (pg_temp.id('v'), pg_temp.id('org'), 'X05 Vessel'),
+  (pg_temp.id('v2'), pg_temp.id('org2'), 'X05 Vessel Two'),
+  (pg_temp.id('v3'), pg_temp.id('org3'), 'X05 Vessel Three');
+INSERT INTO crew_positions (id, vessel_id, title) VALUES
+  (pg_temp.id('pc'), pg_temp.id('v'), 'X05 Deck'), (pg_temp.id('pm'), pg_temp.id('v'), 'X05 Purser'),
+  (pg_temp.id('pe'), pg_temp.id('v'), 'X05 Steward'), (pg_temp.id('pq'), pg_temp.id('v'), 'X05 Cook'),
+  (pg_temp.id('po'), pg_temp.id('v2'), 'X05 Deck Two');
+INSERT INTO crew_assignments (position_id, user_id, start_date) VALUES
+  (pg_temp.id('pc'), pg_temp.id('c'), CURRENT_DATE - 10), (pg_temp.id('pm'), pg_temp.id('m'), CURRENT_DATE - 10),
+  (pg_temp.id('pe'), pg_temp.id('e'), CURRENT_DATE - 30), (pg_temp.id('pq'), pg_temp.id('q'), CURRENT_DATE - 10),
+  (pg_temp.id('po'), pg_temp.id('o'), CURRENT_DATE - 10);
+INSERT INTO partnerships (inviter_id, invitee_id, invitee_email, status)
+VALUES (pg_temp.id('c'), pg_temp.id('p'), 'x05-p-test@example.com', 'accepted');
+
+-- The schedule, written by the people who'd make it (the audit log needs a signed-in actor):
+-- c's own rows (one locked by the manager), manager rows for c (one locked), m's own manager
+-- row, and e's rows from before their role ended
+SELECT set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('c'))::text, true);
+INSERT INTO rotations
+SELECT * FROM jsonb_populate_recordset(NULL::rotations, jsonb_build_array(
+  pg_temp.new_row('copen', 'c', '2041-01-01', '{"rotation_type":"onboard"}'),
+  pg_temp.new_row('clock', 'c', '2041-02-01', '{"locked":true}')));
+SELECT set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('m'))::text, true);
+INSERT INTO rotations
+SELECT * FROM jsonb_populate_recordset(NULL::rotations, jsonb_build_array(
+  pg_temp.new_row('mopen', 'c', '2041-03-01', '{"created_via":"manager","requires_ack":true}'),
+  pg_temp.new_row('mlock', 'c', '2041-04-01', '{"created_via":"manager","locked":true}'),
+  pg_temp.new_row('mown', 'm', '2041-05-01', '{"created_via":"manager"}'),
+  pg_temp.new_row('emgr', 'e', '2041-06-01', '{"created_via":"manager"}'),
+  pg_temp.new_row('elock', 'e', '2041-07-01', '{"created_via":"manager","locked":true}')));
+SELECT set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('e'))::text, true);
+INSERT INTO rotations
+SELECT * FROM jsonb_populate_recordset(NULL::rotations, jsonb_build_array(
+  pg_temp.new_row('ecrew', 'e', '2041-08-01')));
+UPDATE crew_assignments SET end_date = CURRENT_DATE - 1 WHERE user_id = pg_temp.id('e');
+COMMIT;
+
+-- ── Crew ────────────────────────────────────────────────────────────────────
+SELECT pg_temp.expect('crew edits of locked and manager rows keep the server copy, with no error', $b$
+DECLARE v_before JSONB := jsonb_build_array(pg_temp.content('mlock'), pg_temp.content('mopen'), pg_temp.content('clock'));
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  UPDATE rotations SET locked = false WHERE id = pg_temp.id('mlock');
+  UPDATE rotations SET end_date = '2041-03-20', created_via = 'crew', requires_ack = false WHERE id = pg_temp.id('mopen');
+  UPDATE rotations SET end_date = '2041-02-20' WHERE id = pg_temp.id('clock');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a row changed',
+    v_before = jsonb_build_array(pg_temp.content('mlock'), pg_temp.content('mopen'), pg_temp.content('clock')));
+END $b$);
+
+SELECT pg_temp.expect('crew can''t lock their own row, and get no error', $b$
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  UPDATE rotations SET locked = true, requires_ack = true, created_via = 'manager', end_date = '2041-01-12'
+   WHERE id = pg_temp.id('copen');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the row is locked or marked as the manager''s, or the edit was lost',
+    (SELECT NOT locked AND NOT requires_ack AND created_via = 'crew' AND end_date = '2041-01-12'
+       FROM rotations WHERE id = pg_temp.id('copen')));
+END $b$);
+
+SELECT pg_temp.expect('an old app''s mixed upload saves with no error, and keeps locked and manager rows', $b$
+DECLARE
+  v_before JSONB := jsonb_build_array(pg_temp.content('mlock'), pg_temp.content('clock'));
+  v_rows JSONB := jsonb_build_array(
+    pg_temp.changed('mlock', '{"end_date":"2041-04-20","locked":false}'),   -- an old Unlock
+    pg_temp.changed('clock', '{"end_date":"2041-02-20"}'),
+    pg_temp.new_row('upiece', 'c', '2041-03-04', '{"created_via":"manager"}'), -- a split piece
+    pg_temp.new_row('ulockin', 'c', '2041-09-01', '{"locked":true}'),          -- an old Lock in
+    pg_temp.changed('copen', '{"notes":"edited"}'));
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.upload(v_rows);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a locked row changed', v_before = jsonb_build_array(pg_temp.content('mlock'), pg_temp.content('clock')));
+  PERFORM pg_temp.ok('the piece marked as the manager''s was saved', pg_temp.content('upiece') IS NULL);
+  PERFORM pg_temp.ok('the Lock in row wasn''t saved unlocked',
+    (SELECT NOT locked AND created_via = 'crew' FROM rotations WHERE id = pg_temp.id('ulockin')));
+  PERFORM pg_temp.ok('the edit of an open crew row was lost',
+    (SELECT notes = 'edited' FROM rotations WHERE id = pg_temp.id('copen')));
+END $b$);
+
+SELECT pg_temp.expect('an unchanged upload of a locked row writes nothing', $b$
+DECLARE v_row JSONB := jsonb_build_array(pg_temp.changed('mlock', '{}'));
+        v_audits INT := pg_temp.audits('mlock');
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.upload(v_row);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the row was written',
+    (SELECT updated_at = '2020-01-01' FROM rotations WHERE id = pg_temp.id('mlock')) AND pg_temp.audits('mlock') = v_audits);
+END $b$);
+
+SELECT pg_temp.expect('a changed upload of a manager row keeps the server copy and makes the device fetch it again', $b$
+DECLARE v_before JSONB := pg_temp.content('mopen');
+        v_row JSONB := jsonb_build_array(pg_temp.changed('mopen', '{"end_date":"2041-03-20","notes":"mine"}'));
+        v_audits INT := pg_temp.audits('mopen');
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.upload(v_row);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the row changed', pg_temp.content('mopen') = v_before);
+  PERFORM pg_temp.ok('updated_at didn''t move', (SELECT updated_at > '2020-01-01' FROM rotations WHERE id = pg_temp.id('mopen')));
+  PERFORM pg_temp.ok('the audit log has a row for a write that changed nothing', pg_temp.audits('mopen') = v_audits);
+END $b$);
+
+SELECT pg_temp.expect('crew can''t create rows marked as the manager''s, locked, or waiting for an acknowledgement', $b$
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via)
+  VALUES (pg_temp.id('new1'), pg_temp.id('c'), '2041-11-01', '2041-11-02', 'off', 'crew_a', 'manager');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked, requires_ack)
+  VALUES (pg_temp.id('new2'), pg_temp.id('c'), '2041-11-03', '2041-11-04', 'off', 'crew_a', true, true);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a manager-marked row was saved', pg_temp.content('new1') IS NULL);
+  PERFORM pg_temp.ok('a locked row was saved locked',
+    (SELECT NOT locked AND NOT requires_ack AND created_via = 'crew' FROM rotations WHERE id = pg_temp.id('new2')));
+END $b$);
+
+SELECT pg_temp.expect('crew deletes and Reset All keep locked and manager rows', $b$
+DECLARE v_n INT;
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  DELETE FROM rotations WHERE id IN (pg_temp.id('mlock'), pg_temp.id('mopen'), pg_temp.id('clock'));
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  PERFORM pg_temp.ok('deleting by id removed ' || v_n || ' rows', v_n = 0);
+  DELETE FROM rotations WHERE user_id = pg_temp.id('c') AND is_projected = false;   -- Reset All
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('Reset All removed the wrong rows',
+    (SELECT array_agg(id ORDER BY start_date) FROM rotations WHERE user_id = pg_temp.id('c'))
+    = ARRAY[pg_temp.id('clock'), pg_temp.id('mopen'), pg_temp.id('mlock')]);
+END $b$);
+
+-- ── Partners ────────────────────────────────────────────────────────────────
+SELECT pg_temp.expect('a partner can''t change, create or delete locked or manager rows', $b$
+DECLARE v_before JSONB := jsonb_build_array(pg_temp.content('mlock'), pg_temp.content('mopen'));
+BEGIN
+  PERFORM pg_temp.as_user('p');
+  UPDATE rotations SET end_date = '2041-03-25' WHERE id = pg_temp.id('mopen');
+  UPDATE rotations SET locked = false, end_date = '2041-04-25' WHERE id = pg_temp.id('mlock');
+  UPDATE rotations SET locked = true WHERE id = pg_temp.id('copen');
+  PERFORM pg_temp.upload(jsonb_build_array(
+    pg_temp.new_row('pnew1', 'c', '2041-11-01', '{"created_via":"manager"}'),
+    pg_temp.new_row('pnew2', 'c', '2041-11-05', '{"locked":true}')));
+  DELETE FROM rotations WHERE id IN (pg_temp.id('mopen'), pg_temp.id('mlock'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a locked or manager row changed',
+    v_before = jsonb_build_array(pg_temp.content('mlock'), pg_temp.content('mopen')));
+  PERFORM pg_temp.ok('the partner locked a row', (SELECT NOT locked FROM rotations WHERE id = pg_temp.id('copen')));
+  PERFORM pg_temp.ok('the partner made a manager-marked row', pg_temp.content('pnew1') IS NULL);
+  PERFORM pg_temp.ok('the partner made a locked row',
+    (SELECT NOT locked AND created_via = 'crew' FROM rotations WHERE id = pg_temp.id('pnew2')));
+END $b$);
+
+-- ── Managers ────────────────────────────────────────────────────────────────
+SELECT pg_temp.expect('managers must unlock before editing or deleting (RT423), checked after access', $b$
+DECLARE v_before JSONB := pg_temp.content('mlock');
+        v_err TEXT;
+        v_audits INT;
+BEGIN
+  PERFORM pg_temp.as_user('m3');
+  v_err := pg_temp.err(format('SELECT manager_delete_rotation(%L)', pg_temp.id('mlock')));
+  PERFORM pg_temp.ok('another org''s manager got ' || v_err, v_err LIKE 'P0001 Not authorized%');
+  PERFORM pg_temp.as_user('m');
+  v_err := pg_temp.err(format('SELECT manager_delete_rotation(%L)', pg_temp.id('mlock')));
+  PERFORM pg_temp.ok('deleting a locked row gave ' || v_err, v_err = 'RT423 Rotation is locked: unlock it first');
+  v_err := pg_temp.err(format($q$SELECT manager_upsert_rotation(%L, '2041-04-01', '2041-04-12', 'off', 'crew_a', %L)$q$,
+                              pg_temp.id('c'), pg_temp.id('mlock')));
+  PERFORM pg_temp.ok('editing a locked row gave ' || v_err, v_err = 'RT423 Rotation is locked: unlock it first');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the locked row changed', pg_temp.content('mlock') = v_before);
+  v_audits := pg_temp.audits('mlock');
+  PERFORM pg_temp.as_user('m');
+  PERFORM manager_set_rotation_lock(pg_temp.id('mlock'), false);
+  PERFORM manager_upsert_rotation(pg_temp.id('c'), '2041-04-01', '2041-04-12', 'off', 'crew_a', pg_temp.id('mlock'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the unlock and edit weren''t both audited', pg_temp.audits('mlock') = v_audits + 2);
+  PERFORM pg_temp.as_user('m');
+  PERFORM manager_delete_rotation(pg_temp.id('mlock'));
+  PERFORM manager_upsert_rotation(pg_temp.id('c'), '2041-03-01', '2041-03-15', 'onboard', 'crew_a', pg_temp.id('mopen'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the unlocked row wasn''t deleted', pg_temp.content('mlock') IS NULL);
+  PERFORM pg_temp.ok('the open manager row wasn''t edited',
+    (SELECT end_date = '2041-03-15' FROM rotations WHERE id = pg_temp.id('mopen')));
+END $b$);
+
+SELECT pg_temp.expect('a manager schedules, edits and locks their own days in management, but not from the crew app', $b$
+DECLARE v_id UUID; v_before JSONB := pg_temp.content('mown');
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_id := manager_upsert_rotation(pg_temp.id('m'), '2041-12-01', '2041-12-05', 'onboard', 'crew_a');
+  PERFORM manager_upsert_rotation(pg_temp.id('m'), '2041-12-01', '2041-12-06', 'onboard', 'crew_a', v_id);
+  PERFORM manager_set_rotation_lock(v_id, true);
+  PERFORM manager_set_rotation_lock(v_id, false);
+  PERFORM manager_delete_rotation(v_id);
+  UPDATE rotations SET end_date = '2041-05-20' WHERE id = pg_temp.id('mown');
+  DELETE FROM rotations WHERE id = pg_temp.id('mown');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the crew app changed a manager row', pg_temp.content('mown') = v_before);
+END $b$);
+
+SELECT pg_temp.expect('an old app''s lock-all on a manager row from a save doesn''t stop Undo', $b$
+DECLARE v_save JSONB; v_id UUID;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_save := manager_apply_rotation_batch(jsonb_build_array(jsonb_build_object('user_id', pg_temp.id('c'),
+    'start_date', '2041-10-01', 'end_date', '2041-10-05', 'rotation_type', 'off', 'crew_member', 'crew_a')));
+  PERFORM pg_temp.as_admin();
+  SELECT id INTO v_id FROM rotations WHERE user_id = pg_temp.id('c') AND start_date = '2041-10-01';
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.upload((SELECT jsonb_agg(to_jsonb(r) || '{"locked":true}') FROM rotations r WHERE r.id = v_id));
+  PERFORM pg_temp.as_user('m');
+  PERFORM manager_undo_rotation_batch((v_save->>'batch_id')::uuid);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('Undo left the row', NOT EXISTS (SELECT 1 FROM rotations WHERE id = v_id));
+END $b$);
+
+-- ── Nobody manages them any more ────────────────────────────────────────────
+SELECT pg_temp.expect('someone with no current managed role can edit and delete their manager and locked rows', $b$
+DECLARE v_n INT;
+BEGIN
+  PERFORM pg_temp.as_user('e');
+  UPDATE rotations SET end_date = '2041-06-20' WHERE id = pg_temp.id('emgr');
+  UPDATE rotations SET end_date = '2041-07-20' WHERE id = pg_temp.id('elock');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('their edits were lost',
+    (SELECT array_agg(end_date ORDER BY start_date) FROM rotations WHERE id IN (pg_temp.id('emgr'), pg_temp.id('elock')))
+    = ARRAY['2041-06-20'::date, '2041-07-20'::date]);
+  PERFORM pg_temp.ok('an edit changed who made the row or its lock',
+    (SELECT bool_and(created_via = 'manager') AND bool_or(locked) FROM rotations
+      WHERE id IN (pg_temp.id('emgr'), pg_temp.id('elock'))));
+  PERFORM pg_temp.as_user('e');
+  DELETE FROM rotations WHERE id IN (pg_temp.id('emgr'), pg_temp.id('elock'));
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  PERFORM pg_temp.ok('deleted ' || v_n || ' of 2 rows', v_n = 2);
+END $b$);
+
+SELECT pg_temp.expect('someone with no current managed role still can''t lock rows or mark them as the manager''s', $b$
+BEGIN
+  PERFORM pg_temp.as_user('e');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, locked)
+  VALUES (pg_temp.id('enew'), pg_temp.id('e'), '2041-11-01', '2041-11-02', 'off', 'crew_a', 'manager', true);
+  UPDATE rotations SET locked = true, created_via = 'manager', requires_ack = true WHERE id = pg_temp.id('ecrew');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the new row wasn''t saved as theirs and unlocked',
+    (SELECT created_via = 'crew' AND NOT locked FROM rotations WHERE id = pg_temp.id('enew')));
+  PERFORM pg_temp.ok('their own row became locked or the manager''s',
+    (SELECT created_via = 'crew' AND NOT locked AND NOT requires_ack FROM rotations WHERE id = pg_temp.id('ecrew')));
+END $b$);
+
+-- ── Who counts as managed ───────────────────────────────────────────────────
+SELECT pg_temp.expect('is_managed_crew answers only for the caller and their partner', $b$
+DECLARE v_got TEXT := '';
+        v_case RECORD;
+BEGIN
+  FOR v_case IN SELECT * FROM (VALUES
+      ('c', 'c', true), ('p', 'c', true), ('m', 'm', true),    -- self, partner, a manager aboard
+      ('c', 'm', false), ('m3', 'c', false), ('m3', 'm3', false), -- someone else, a stranger, no role
+      ('p', 'p', false), ('e', 'e', false), ('q', 'q', false),   -- no role, ended role, not accepted
+      ('o', 'o', false), ('c', 'e', false)) t(caller, target, expected)
+  LOOP
+    PERFORM pg_temp.as_user(v_case.caller);
+    IF public.is_managed_crew(pg_temp.id(v_case.target)) IS DISTINCT FROM v_case.expected THEN
+      v_got := v_got || format(' %s asking about %s', v_case.caller, v_case.target);
+    END IF;
+  END LOOP;
+  PERFORM set_config('request.jwt.claims', '', true);
+  IF public.is_managed_crew(pg_temp.id('c')) IS DISTINCT FROM false THEN v_got := v_got || ' nobody signed in'; END IF;
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('wrong answer for' || v_got, v_got = '');
+  PERFORM pg_temp.ok('grants: signed-in users only',
+    has_function_privilege('authenticated', 'public.is_managed_crew(uuid)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.is_managed_crew(uuid)', 'EXECUTE')
+    AND NOT has_function_privilege('authenticated', 'public.guard_direct_rotation_write()', 'EXECUTE'));
+END $b$);
+
+-- ── 031's one-off clean-ups, on the rows added before it ────────────────────
+SELECT pg_temp.expect('031 unlocked rows crew locked, all dates, and kept managers'' locks', $b$
+BEGIN
+  PERFORM pg_temp.ok('a row crew or a partner locked is still locked: ' || (
+      SELECT string_agg(n, ', ') FROM unnest(ARRAY['lockin', 'past', 'partner', 'selflock', 'noaudit', 'rpast']) n
+       WHERE (SELECT locked FROM rotations WHERE id = pg_temp.id(n)) IS NOT FALSE),
+    NOT EXISTS (SELECT 1 FROM rotations WHERE locked AND id IN (SELECT pg_temp.id(n)
+      FROM unnest(ARRAY['lockin', 'past', 'partner', 'selflock', 'noaudit', 'rpast']) n)));
+  PERFORM pg_temp.ok('a manager''s lock was removed',
+    (SELECT count(*) = 3 AND bool_and(locked) FROM rotations
+      WHERE id IN (pg_temp.id('slock'), pg_temp.id('minsert'))
+         OR (user_id = pg_temp.id('m0') AND start_date = '2040-08-01')));
+  PERFORM pg_temp.ok('the clean-up isn''t recorded as the made-up user in its own batch',
+    EXISTS (SELECT 1 FROM rotation_audit WHERE rotation_id = pg_temp.id('lockin') AND action = 'UPDATE'
+             AND actor_id = '00000000-0000-0000-0000-000000000031'
+             AND batch_id = '00000000-0000-0000-0000-000000000031'
+             AND (after_data->>'locked') = 'false'));
+END $b$);
+
+SELECT pg_temp.expect('031 made crew-made pieces marked as the manager''s crew rows again', $b$
+BEGIN
+  PERFORM pg_temp.ok('the piece is still the manager''s',
+    (SELECT created_via = 'crew' AND NOT requires_ack FROM rotations WHERE id = pg_temp.id('piece')));
+  PERFORM pg_temp.ok('a manager''s row stopped being the manager''s',
+    (SELECT count(*) = 3 AND bool_and(created_via = 'manager') FROM rotations
+      WHERE id = pg_temp.id('minsert')
+         OR (user_id = pg_temp.id('m0') AND start_date = '2040-07-01')
+         OR (user_id = pg_temp.id('c0') AND start_date = '2040-09-01')));
+END $b$);
+
+SELECT pg_temp.expect('the kept-history view still shows a past row 031 unlocked for a removed person', $b$
+DECLARE v_shown UUID[];
+BEGIN
+  PERFORM pg_temp.as_user('m0');
+  SELECT array_agg(rotation_id) INTO v_shown
+    FROM get_vessel_rotations(pg_temp.id('sv'), CURRENT_DATE - 90, CURRENT_DATE + 30) WHERE user_id = pg_temp.id('r0');
+  PERFORM pg_temp.ok('the removed person''s past rows aren''t both shown',
+    v_shown @> ARRAY[pg_temp.id('rpast'), pg_temp.id('rpast2')]);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the removed person''s past row is still locked',
+    (SELECT NOT locked FROM rotations WHERE id = pg_temp.id('rpast')));
+  -- Anything they change themselves after removal still drops out, as before
+  PERFORM pg_temp.as_user('r0');
+  UPDATE rotations SET notes = 'later' WHERE id = pg_temp.id('rpast2');
+  PERFORM pg_temp.as_user('m0');
+  PERFORM pg_temp.ok('a row changed after removal is shown',
+    NOT EXISTS (SELECT 1 FROM get_vessel_rotations(pg_temp.id('sv'), CURRENT_DATE - 90, CURRENT_DATE + 30)
+                 WHERE rotation_id = pg_temp.id('rpast2')));
+END $b$);
+
+-- ── Cleanup, then the result ────────────────────────────────────────────────
+BEGIN;
+SELECT set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('m'))::text, true);
+DELETE FROM rotations WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0']) n);
+DELETE FROM rotation_audit WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0']) n);
+DELETE FROM partnerships WHERE inviter_id IN (pg_temp.id('c'), pg_temp.id('c0'));
+DELETE FROM crew_assignments WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'e', 'q', 'o', 'm0', 'c0', 'r0']) n);
+DELETE FROM crew_positions WHERE vessel_id IN (pg_temp.id('v'), pg_temp.id('v2'), pg_temp.id('v3'), pg_temp.id('sv'));
+DELETE FROM vessels WHERE id IN (pg_temp.id('v'), pg_temp.id('v2'), pg_temp.id('v3'), pg_temp.id('sv'));
+DELETE FROM org_memberships WHERE org_id IN (pg_temp.id('org'), pg_temp.id('org2'), pg_temp.id('org3'), pg_temp.id('so'));
+DELETE FROM organizations WHERE id IN (pg_temp.id('org'), pg_temp.id('org2'), pg_temp.id('org3'), pg_temp.id('so'));
+DELETE FROM auth.users WHERE id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0']) n);
+COMMIT;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x05_failed) THEN
+    RAISE EXCEPTION 'X-05 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x05_failed);
+  END IF;
+END $$;
+SELECT 'X05_OK';
+SQL
+
+# ---------------------------------------------------------------------------
 # SEC-01 Assertion: No SECURITY DEFINER function may be anon-executable
 #
 # Guards against the regression class where CREATE OR REPLACE FUNCTION in a
@@ -1046,4 +1592,4 @@ if [[ ${#FAILED[@]} -gt 0 ]]; then
 fi
 
 echo ""
-echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01, X-02, X-03, X-04 and SEC-01 checks passed."
+echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01, X-02, X-03, X-04, X-05 and SEC-01 checks passed."
