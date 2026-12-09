@@ -2,10 +2,10 @@
 # migration-replay.sh
 #
 # Applies all migrations to a local Supabase instance and runs fixture
-# assertions P-02, P-04 and X-01 to X-05, plus the SEC-01 grant check. Once the
-# migrations apply, every check runs even if one fails. Any failure still makes
-# the script exit with an error. Just before 031, it adds the rows X-05 uses to
-# check 031's one-off clean-ups.
+# assertions P-02, P-04, X-01 to X-05 and R9-6, plus the SEC-01 grant check.
+# Once the migrations apply, every check runs even if one fails. Any failure
+# still makes the script exit with an error. Just before 031, it adds the rows
+# X-05 uses to check 031's one-off clean-ups.
 #
 # Prerequisites:
 #   - supabase start has already been run (local Supabase Docker stack is up)
@@ -1691,6 +1691,319 @@ SELECT 'X05_OK';
 SQL
 
 # ---------------------------------------------------------------------------
+# R9-6 Fixture: rows cleared by Reset All stay cleared (032)
+#
+# Reset All (clear_my_rotations) deletes the person's rows of one type and saves the
+# server's time on their profile. A direct write that adds a row of theirs which isn't on
+# the server, made and last changed before that time, is skipped without an error: a row
+# waiting on one of their devices, an older app version, or their partner's. Rows on the
+# server, newer rows, other people's rows, the other type, the service role and the
+# manager functions are unaffected. Before 032 there's no server time, so the fixture
+# clears the way the app did and those rows come back.
+# ---------------------------------------------------------------------------
+echo "==> Running R9-6 fixture (Reset All keeps cleared rows cleared)..."
+
+run_fixture "R9-6" R96_OK "rows cleared by Reset All stay cleared" <<'SQL'
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('r96-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.act(p TEXT, p_role TEXT DEFAULT 'authenticated') RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  IF p <> 'postgres' THEN PERFORM set_config('role', p_role, true); END IF;
+END $$;
+
+-- A row as the crew app uploads it
+CREATE FUNCTION pg_temp.row(p_id TEXT, p_owner TEXT, p_projected BOOLEAN, p_created TIMESTAMPTZ,
+                            p_updated TIMESTAMPTZ, p_end INT DEFAULT 44) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT jsonb_build_object('id', pg_temp.id(p_id), 'user_id', pg_temp.id(p_owner),
+    'start_date', CURRENT_DATE + 40, 'end_date', CURRENT_DATE + p_end, 'rotation_type', 'off',
+    'crew_member', 'crew_a', 'is_projected', p_projected, 'created_at', p_created, 'updated_at', p_updated)
+$$;
+
+-- An upload, shaped as PostgREST sends it: one statement for the batch, every sent column
+-- set on conflict (id and the device's times included)
+CREATE FUNCTION pg_temp.upload(p_rows JSONB) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO public.rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected, created_at, updated_at)
+  SELECT id, user_id, start_date, end_date, rotation_type, crew_member, is_projected, created_at, updated_at
+    FROM jsonb_populate_recordset(NULL::public.rotations, p_rows)
+  ON CONFLICT (id) DO UPDATE SET
+    id = EXCLUDED.id, user_id = EXCLUDED.user_id, start_date = EXCLUDED.start_date, end_date = EXCLUDED.end_date,
+    rotation_type = EXCLUDED.rotation_type, crew_member = EXCLUDED.crew_member, is_projected = EXCLUDED.is_projected,
+    created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at;
+END $$;
+
+CREATE FUNCTION pg_temp.up(p_id TEXT, p_owner TEXT, p_projected BOOLEAN, p_created TIMESTAMPTZ,
+                           p_updated TIMESTAMPTZ, p_end INT DEFAULT 44) RETURNS VOID LANGUAGE sql AS $$
+  SELECT pg_temp.upload(jsonb_build_array(pg_temp.row(p_id, p_owner, p_projected, p_created, p_updated, p_end)))
+$$;
+
+CREATE FUNCTION pg_temp.has(p_id TEXT) RETURNS BOOLEAN LANGUAGE sql AS
+$$ SELECT EXISTS (SELECT 1 FROM public.rotations WHERE id = pg_temp.id(p_id)) $$;
+
+-- A profile's clear time, read so this compiles before 032 too
+CREATE FUNCTION pg_temp.cleared(p TEXT, p_col TEXT) RETURNS TIMESTAMPTZ LANGUAGE sql AS
+$$ SELECT (to_jsonb(pr) ->> p_col)::timestamptz FROM public.profiles pr WHERE pr.id = pg_temp.id(p) $$;
+
+CREATE FUNCTION pg_temp.has_032() RETURNS BOOLEAN LANGUAGE sql AS
+$$ SELECT to_regprocedure('public.clear_my_rotations(boolean)') IS NOT NULL $$;
+
+-- Reset All of one type, as the current user: 032's function, or before it, as the app did
+CREATE FUNCTION pg_temp.clear(p_projected BOOLEAN) RETURNS TIMESTAMPTZ LANGUAGE plpgsql AS $$
+DECLARE v_at TIMESTAMPTZ;
+BEGIN
+  IF pg_temp.has_032() THEN
+    EXECUTE 'SELECT public.clear_my_rotations($1)' INTO v_at USING p_projected;
+    RETURN v_at;
+  END IF;
+  DELETE FROM public.rotations WHERE user_id = (SELECT auth.uid()) AND is_projected = p_projected;
+  RETURN now();
+END $$;
+
+CREATE FUNCTION pg_temp.clear_time(p_owner TEXT, p_projected BOOLEAN) RETURNS TIMESTAMPTZ LANGUAGE plpgsql AS $$
+DECLARE v_at TIMESTAMPTZ;
+BEGIN
+  EXECUTE 'SELECT public.rotation_clear_time($1, $2)' INTO v_at USING pg_temp.id(p_owner), p_projected;
+  RETURN v_at;
+END $$;
+
+-- m manages c, p is c's partner, o hasn't cleared, u has no manager now but has rows a
+-- manager once marked
+DO $$
+DECLARE
+  v_org     UUID;
+  v_vessel  UUID;
+  v_pos     UUID;
+  v_old     TIMESTAMPTZ := now() - interval '2 days';
+  v_new     TIMESTAMPTZ := now() + interval '1 second';
+  v_at      TIMESTAMPTZ;
+  v_again   TIMESTAMPTZ;
+  v_far     TIMESTAMPTZ := date_trunc('milliseconds', now() + interval '1 day');
+  v_mgr_row UUID;
+  v_users   UUID[] := ARRAY(SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'o', 'u']) n);
+  v_fail    TEXT[] := '{}';
+BEGIN
+  PERFORM pg_temp.act('postgres');
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'r96-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m', 'c', 'p', 'o', 'u']) n;
+  INSERT INTO profiles (id) SELECT unnest(v_users) ON CONFLICT (id) DO NOTHING;
+
+  INSERT INTO organizations (name, created_by) VALUES ('R96 Org', pg_temp.id('m')) RETURNING id INTO v_org;
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at)
+  VALUES (v_org, pg_temp.id('m'), 'manager', now()), (v_org, pg_temp.id('c'), 'crew', now());
+  INSERT INTO vessels (org_id, name) VALUES (v_org, 'R96 Vessel') RETURNING id INTO v_vessel;
+  INSERT INTO crew_positions (vessel_id, title) VALUES (v_vessel, 'R96 Officer') RETURNING id INTO v_pos;
+  INSERT INTO crew_assignments (position_id, user_id, start_date) VALUES (v_pos, pg_temp.id('c'), CURRENT_DATE - 10);
+  INSERT INTO partnerships (inviter_id, invitee_id, invitee_email, status)
+  VALUES (pg_temp.id('c'), pg_temp.id('p'), 'r96-p-test@example.com', 'accepted');
+  -- u's rows from when a manager had them
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, locked, created_at, updated_at)
+  VALUES (pg_temp.id('u_mgr'), pg_temp.id('u'), CURRENT_DATE + 40, CURRENT_DATE + 44, 'onboard', 'crew_a', 'manager', false, v_old, v_old),
+         (pg_temp.id('u_lock'), pg_temp.id('u'), CURRENT_DATE + 50, CURRENT_DATE + 54, 'onboard', 'crew_a', 'crew', true, v_old, v_old);
+
+  -- ── Before the clear ──────────────────────────────────────────────────────
+  PERFORM pg_temp.act('c');
+  PERFORM pg_temp.up('mine', 'c', false, v_old, v_old);
+  PERFORM pg_temp.up('held', 'c', false, v_old, v_old, 45);
+  PERFORM pg_temp.up('nullproj', 'c', NULL, v_old, v_old);
+  PERFORM pg_temp.up('guess', 'c', true, v_old, v_old);
+  PERFORM pg_temp.act('p');
+  PERFORM pg_temp.up('p_own', 'p', false, v_old, v_old);
+  PERFORM pg_temp.act('m');
+  v_mgr_row := manager_upsert_rotation(pg_temp.id('c'), CURRENT_DATE + 60, CURRENT_DATE + 70, 'onboard', 'crew_a');
+  PERFORM manager_set_rotation_lock(pg_temp.id('held'), true);
+
+  -- ── Reset All of confirmed rows, by c (managed) and u (not managed) ───────
+  PERFORM pg_temp.act('c');
+  v_at := pg_temp.clear(false);
+  PERFORM pg_temp.act('u');
+  PERFORM pg_temp.clear(false);
+
+  PERFORM pg_temp.act('postgres');
+  IF pg_temp.has('mine') THEN v_fail := v_fail || 'the clear left a crew row'::text; END IF;
+  IF pg_temp.has('nullproj') THEN v_fail := v_fail || 'the clear left a row with no is_projected value'::text; END IF;
+  IF NOT pg_temp.has('guess') THEN v_fail := v_fail || 'the clear removed the other type'::text; END IF;
+  IF NOT EXISTS (SELECT 1 FROM rotations WHERE id = v_mgr_row) THEN
+    v_fail := v_fail || 'the clear removed the manager''s row'::text;
+  END IF;
+  IF NOT pg_temp.has('held') THEN v_fail := v_fail || 'the clear removed a locked row'::text; END IF;
+  IF NOT pg_temp.has('p_own') THEN v_fail := v_fail || 'the clear removed the partner''s own row'::text; END IF;
+  IF pg_temp.has('u_mgr') OR pg_temp.has('u_lock') THEN
+    v_fail := v_fail || 'the clear left rows of someone with no manager'::text;
+  END IF;
+  IF pg_temp.has_032() THEN
+    IF pg_temp.cleared('c', 'rotations_cleared_at') IS DISTINCT FROM v_at THEN
+      v_fail := v_fail || 'the clear time saved isn''t the one returned'::text;
+    END IF;
+    IF v_at IS DISTINCT FROM date_trunc('milliseconds', now()) THEN
+      v_fail := v_fail || 'the clear time isn''t the server''s, to the millisecond'::text;
+    END IF;
+    IF pg_temp.cleared('c', 'projections_cleared_at') IS NOT NULL THEN
+      v_fail := v_fail || 'the clear set the other type''s time'::text;
+    END IF;
+  END IF;
+
+  -- ── Devices with rows from before the clear upload them: none come back, no error ──
+  PERFORM pg_temp.act('c');
+  PERFORM pg_temp.up('mine', 'c', false, v_old, v_old);              -- an edit waiting to upload
+  PERFORM pg_temp.up('offline', 'c', false, v_old, v_old);           -- a row never uploaded
+  PERFORM pg_temp.up('nullproj', 'c', NULL, v_old, v_old);           -- no is_projected value: confirmed
+  PERFORM pg_temp.upload(jsonb_build_array(                          -- one batch, mixed
+    pg_temp.row('b_stale', 'c', false, v_old, v_old),
+    pg_temp.row('b_new', 'c', false, v_new, v_new),
+    pg_temp.row('b_piece', 'c', false, v_old, v_new)));
+  PERFORM pg_temp.act('p');
+  PERFORM pg_temp.up('partners', 'c', false, v_old, v_old);          -- through the partner's sign-in
+  PERFORM pg_temp.act('u');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, created_at, updated_at)
+  VALUES (pg_temp.id('u_mgr'), pg_temp.id('u'), CURRENT_DATE + 40, CURRENT_DATE + 44, 'onboard', 'crew_a', 'manager', v_old, v_old);
+  PERFORM pg_temp.act('postgres');
+  IF pg_temp.has('mine') THEN v_fail := v_fail || 'an upload put back a cleared row'::text; END IF;
+  IF pg_temp.has('offline') THEN v_fail := v_fail || 'an upload added a row from before the clear'::text; END IF;
+  IF pg_temp.has('nullproj') THEN v_fail := v_fail || 'an upload put back a row with no is_projected value'::text; END IF;
+  IF pg_temp.has('b_stale') THEN v_fail := v_fail || 'a batch upload added a row from before the clear'::text; END IF;
+  IF NOT pg_temp.has('b_new') OR NOT pg_temp.has('b_piece') THEN
+    v_fail := v_fail || 'a batch upload skipped a row from after the clear'::text;
+  END IF;
+  IF pg_temp.has('partners') THEN v_fail := v_fail || 'the partner put back a row from before the clear'::text; END IF;
+  IF pg_temp.has('u_mgr') THEN v_fail := v_fail || 'someone with no manager put back a manager-marked row'::text; END IF;
+
+  -- ── Everything else is saved as before ────────────────────────────────────
+  PERFORM pg_temp.act('c');
+  PERFORM pg_temp.up('new', 'c', false, v_new, v_new);               -- made after the clear
+  PERFORM pg_temp.up('piece', 'c', false, v_old, v_new);             -- a piece of an older row, made after it
+  PERFORM pg_temp.up('exact', 'c', false, v_at, v_at);               -- made at the clear time
+  PERFORM pg_temp.up('guess', 'c', true, v_old, v_old, 43);          -- the other type, already here
+  PERFORM pg_temp.up('guess2', 'c', true, v_old, v_old);             -- the other type, new
+  PERFORM pg_temp.up('new', 'c', false, v_old, v_old, 43);           -- a row here, changed with a slow clock
+  PERFORM pg_temp.act('p');
+  PERFORM pg_temp.up('p_own2', 'p', false, v_old, v_old);            -- the partner's own row
+  PERFORM pg_temp.act('o');
+  PERFORM pg_temp.up('others', 'o', false, v_old, v_old);            -- someone who hasn't cleared
+  PERFORM pg_temp.act('c', 'service_role');
+  PERFORM pg_temp.up('svc', 'c', false, v_old, v_old);               -- the service role
+  PERFORM pg_temp.act('m');
+  v_mgr_row := manager_upsert_rotation(pg_temp.id('c'), CURRENT_DATE + 80, CURRENT_DATE + 85, 'onboard', 'crew_a');
+  PERFORM pg_temp.act('postgres');
+  IF NOT pg_temp.has('new') THEN v_fail := v_fail || 'a row made after the clear was skipped'::text; END IF;
+  IF NOT pg_temp.has('piece') THEN v_fail := v_fail || 'a row changed after the clear was skipped'::text; END IF;
+  IF NOT pg_temp.has('exact') THEN v_fail := v_fail || 'a row made at the clear time was skipped'::text; END IF;
+  IF NOT pg_temp.has('guess2') THEN v_fail := v_fail || 'a row of the other type was skipped'::text; END IF;
+  IF NOT pg_temp.has('p_own2') THEN v_fail := v_fail || 'the partner''s own row was skipped'::text; END IF;
+  IF NOT pg_temp.has('others') THEN v_fail := v_fail || 'another person''s row was skipped'::text; END IF;
+  IF NOT pg_temp.has('svc') THEN v_fail := v_fail || 'the service role''s row was skipped'::text; END IF;
+  IF (SELECT end_date FROM rotations WHERE id = pg_temp.id('new')) IS DISTINCT FROM CURRENT_DATE + 43 THEN
+    v_fail := v_fail || 'a change to a row on the server was skipped'::text;
+  END IF;
+  IF (SELECT end_date FROM rotations WHERE id = pg_temp.id('guess')) IS DISTINCT FROM CURRENT_DATE + 43 THEN
+    v_fail := v_fail || 'a change to a row of the other type was skipped'::text;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM rotations WHERE id = v_mgr_row) THEN
+    v_fail := v_fail || 'the manager''s new row was skipped'::text;
+  END IF;
+
+  IF pg_temp.has_032() THEN
+    -- ── Who can read a clear time ─────────────────────────────────────────────
+    PERFORM pg_temp.act('c');
+    IF pg_temp.clear_time('c', false) IS DISTINCT FROM v_at OR pg_temp.clear_time('c', true) IS NOT NULL THEN
+      v_fail := v_fail || 'the person can''t read their clear times'::text;
+    END IF;
+    PERFORM pg_temp.act('p');
+    IF pg_temp.clear_time('c', false) IS DISTINCT FROM v_at THEN
+      v_fail := v_fail || 'the partner can''t read the clear time'::text;
+    END IF;
+    PERFORM pg_temp.act('o');
+    IF pg_temp.clear_time('c', false) IS NOT NULL THEN
+      v_fail := v_fail || 'someone else read the clear time'::text;
+    END IF;
+
+    -- ── Only the function sets the clear times ────────────────────────────────
+    PERFORM pg_temp.act('c');
+    UPDATE profiles SET rotations_cleared_at = NULL, projections_cleared_at = now() WHERE id = pg_temp.id('c');
+    INSERT INTO profiles (id, settings, rotations_cleared_at) VALUES (pg_temp.id('c'), '{}', now() - interval '9 days')
+      ON CONFLICT (id) DO UPDATE SET settings = EXCLUDED.settings, rotations_cleared_at = EXCLUDED.rotations_cleared_at;
+    -- The crew app's settings upload still saves its settings
+    INSERT INTO profiles (id, settings) VALUES (pg_temp.id('c'), '{"r96": true}')
+      ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id, settings = EXCLUDED.settings;
+    PERFORM pg_temp.act('postgres');
+    IF pg_temp.cleared('c', 'rotations_cleared_at') IS DISTINCT FROM v_at
+       OR pg_temp.cleared('c', 'projections_cleared_at') IS NOT NULL THEN
+      v_fail := v_fail || 'a direct write changed a clear time'::text;
+    END IF;
+    IF (SELECT settings FROM profiles WHERE id = pg_temp.id('c')) IS DISTINCT FROM '{"r96": true}'::jsonb THEN
+      v_fail := v_fail || 'the settings upload wasn''t saved'::text;
+    END IF;
+
+    -- ── Refused calls ─────────────────────────────────────────────────────────
+    PERFORM pg_temp.act('c');
+    BEGIN
+      PERFORM public.clear_my_rotations(NULL);
+      v_fail := v_fail || 'a clear ran with no type'::text;
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    PERFORM set_config('request.jwt.claims', '', true);
+    BEGIN
+      PERFORM public.clear_my_rotations(false);
+      v_fail := v_fail || 'a clear ran with nobody signed in'::text;
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+
+    -- ── Clearing projections uses its own time ───────────────────────────────
+    PERFORM pg_temp.act('postgres');
+    UPDATE profiles SET rotations_cleared_at = NULL WHERE id = pg_temp.id('c');
+    PERFORM pg_temp.act('c');
+    v_again := pg_temp.clear(true);
+    PERFORM pg_temp.up('proj_stale', 'c', true, v_old, v_old);
+    PERFORM pg_temp.up('conf_old', 'c', false, v_old, v_old);
+    PERFORM pg_temp.up('null_old', 'c', NULL, v_old, v_old);
+    PERFORM pg_temp.act('postgres');
+    IF pg_temp.has('guess') OR pg_temp.has('guess2') THEN v_fail := v_fail || 'clearing projections left one'::text; END IF;
+    IF NOT pg_temp.has('new') THEN v_fail := v_fail || 'clearing projections removed a confirmed row'::text; END IF;
+    IF pg_temp.cleared('c', 'projections_cleared_at') IS DISTINCT FROM v_again
+       OR pg_temp.cleared('c', 'rotations_cleared_at') IS NOT NULL THEN
+      v_fail := v_fail || 'clearing projections saved the wrong times'::text;
+    END IF;
+    IF pg_temp.has('proj_stale') THEN v_fail := v_fail || 'an upload added a projection from before its clear'::text; END IF;
+    IF NOT pg_temp.has('conf_old') OR NOT pg_temp.has('null_old') THEN
+      v_fail := v_fail || 'the projections'' clear time skipped a confirmed row'::text;
+    END IF;
+
+    -- ── A later clear never moves the time back, and only clears the caller's rows ──
+    UPDATE profiles SET rotations_cleared_at = v_far WHERE id = pg_temp.id('c');
+    PERFORM pg_temp.act('c');
+    v_again := pg_temp.clear(false);
+    PERFORM pg_temp.act('postgres');
+    IF v_again IS DISTINCT FROM v_far OR pg_temp.cleared('c', 'rotations_cleared_at') IS DISTINCT FROM v_far THEN
+      v_fail := v_fail || 'a later clear moved the time back'::text;
+    END IF;
+    IF NOT pg_temp.has('others') OR NOT pg_temp.has('p_own') OR NOT pg_temp.has('p_own2') THEN
+      v_fail := v_fail || 'a clear removed another person''s row'::text;
+    END IF;
+  END IF;
+
+  PERFORM pg_temp.act('postgres');
+  DELETE FROM rotations WHERE user_id = ANY (v_users);
+  DELETE FROM rotation_audit WHERE user_id = ANY (v_users);
+  DELETE FROM partnerships WHERE inviter_id = pg_temp.id('c');
+  DELETE FROM crew_assignments WHERE position_id = v_pos;
+  DELETE FROM crew_positions WHERE id = v_pos;
+  DELETE FROM vessels WHERE id = v_vessel;
+  DELETE FROM org_memberships WHERE org_id = v_org;
+  DELETE FROM organizations WHERE id = v_org;
+  DELETE FROM auth.users WHERE id = ANY (v_users);
+
+  IF cardinality(v_fail) > 0 THEN
+    RAISE EXCEPTION 'R9-6 FIXTURE FAILED: %', array_to_string(v_fail, '; ');
+  END IF;
+  RAISE NOTICE 'R9-6 PASSED: rows cleared by Reset All stay cleared';
+END $$;
+SELECT 'R96_OK';
+SQL
+
+# ---------------------------------------------------------------------------
 # SEC-01 Assertion: No SECURITY DEFINER function may be anon-executable
 #
 # Guards against the regression class where CREATE OR REPLACE FUNCTION in a
@@ -1739,4 +2052,4 @@ if [[ ${#FAILED[@]} -gt 0 ]]; then
 fi
 
 echo ""
-echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01, X-02, X-03, X-04, X-05 and SEC-01 checks passed."
+echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01, X-02, X-03, X-04, X-05, R9-6 and SEC-01 checks passed."
