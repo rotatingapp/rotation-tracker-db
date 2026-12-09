@@ -57,7 +57,7 @@ DO $$
 BEGIN
   INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
   SELECT pg_temp.id(n), 'x05-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
-  FROM unnest(ARRAY['m0', 'c0', 'p0', 'r0', 'm1', 'x1', 'x2']) n;
+  FROM unnest(ARRAY['m0', 'c0', 'p0', 'r0', 'm1', 'x1', 'x2', 'h0', 'c2', 'p2']) n;
   INSERT INTO organizations (id, name, created_by) VALUES
     (pg_temp.id('so'), 'X05 Seed Org', pg_temp.id('m0')),
     (pg_temp.id('so2'), 'X05 Seed Org Two', pg_temp.id('x2'));
@@ -66,22 +66,29 @@ BEGIN
     (pg_temp.id('so'), pg_temp.id('c0'), 'crew', now()),
     (pg_temp.id('so'), pg_temp.id('r0'), 'crew', now()),
     (pg_temp.id('so'), pg_temp.id('m1'), 'manager', now()),
-    (pg_temp.id('so'), pg_temp.id('x1'), 'manager', now());
+    (pg_temp.id('so'), pg_temp.id('x1'), 'manager', now()),
+    (pg_temp.id('so'), pg_temp.id('p0'), 'crew', now()),
+    (pg_temp.id('so'), pg_temp.id('h0'), 'crew', now()),
+    (pg_temp.id('so'), pg_temp.id('c2'), 'crew', now()),
+    (pg_temp.id('so2'), pg_temp.id('p2'), 'manager', now());
   INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('sv'), pg_temp.id('so'), 'X05 Seed Vessel');
   INSERT INTO crew_positions (id, vessel_id, title) VALUES
     (pg_temp.id('spc'), pg_temp.id('sv'), 'X05 Seed Deck'),
     (pg_temp.id('spm'), pg_temp.id('sv'), 'X05 Seed Purser'),
     (pg_temp.id('spr'), pg_temp.id('sv'), 'X05 Seed Steward'),
     (pg_temp.id('sp1'), pg_temp.id('sv'), 'X05 Seed Mate'),
-    (pg_temp.id('spx'), pg_temp.id('sv'), 'X05 Seed Bosun');
+    (pg_temp.id('spx'), pg_temp.id('sv'), 'X05 Seed Bosun'),
+    (pg_temp.id('sph'), pg_temp.id('sv'), 'X05 Seed Engineer');
   INSERT INTO crew_assignments (position_id, user_id, start_date) VALUES
     (pg_temp.id('spc'), pg_temp.id('c0'), CURRENT_DATE - 60),
     (pg_temp.id('spm'), pg_temp.id('m0'), CURRENT_DATE - 60),
     (pg_temp.id('spr'), pg_temp.id('r0'), CURRENT_DATE - 60),
     (pg_temp.id('sp1'), pg_temp.id('m1'), CURRENT_DATE - 60),
-    (pg_temp.id('spx'), pg_temp.id('x1'), CURRENT_DATE - 60);
-  INSERT INTO partnerships (inviter_id, invitee_id, invitee_email, status)
-  VALUES (pg_temp.id('c0'), pg_temp.id('p0'), 'x05-p0-test@example.com', 'accepted');
+    (pg_temp.id('spx'), pg_temp.id('x1'), CURRENT_DATE - 60),
+    (pg_temp.id('sph'), pg_temp.id('h0'), CURRENT_DATE - 60);
+  INSERT INTO partnerships (inviter_id, invitee_id, invitee_email, status) VALUES
+    (pg_temp.id('c0'), pg_temp.id('p0'), 'x05-p0-test@example.com', 'accepted'),
+    (pg_temp.id('c2'), pg_temp.id('p2'), 'x05-p2-test@example.com', 'accepted');
 
   -- Rows from the crew app, including an old version's Lock in and split day
   PERFORM pg_temp.act('c0');
@@ -91,10 +98,15 @@ BEGIN
     (pg_temp.id('piece'), pg_temp.id('c0'), '2040-03-01', '2040-03-03', 'off', 'crew_a', 'manager', false, true),
     (pg_temp.id('slock'), pg_temp.id('c0'), '2040-02-01', '2040-02-05', 'onboard', 'crew_a', 'crew', false, false);
 
-  -- A row from the partner's account
+  -- A row from the partner's account. The partner is crew in the same organisation.
   PERFORM pg_temp.act('p0');
   INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked)
   VALUES (pg_temp.id('partner'), pg_temp.id('c0'), '2040-04-01', '2040-04-05', 'off', 'crew_a', true);
+
+  -- A row from the account of a partner who manages another organisation
+  PERFORM pg_temp.act('p2');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked)
+  VALUES (pg_temp.id('xorg'), pg_temp.id('c2'), '2040-04-10', '2040-04-12', 'off', 'crew_a', true);
 
   -- The manager's rows: a lock, a locked row, their own days from the crew app and from
   -- management (one of them locked), and a day for the crew member
@@ -109,6 +121,8 @@ BEGIN
   PERFORM manager_set_rotation_lock(
     (SELECT id FROM rotations WHERE user_id = pg_temp.id('m0') AND start_date = '2040-08-01'), true);
   PERFORM manager_upsert_rotation(pg_temp.id('c0'), '2040-09-01', '2040-09-05', 'onboard', 'crew_a');
+  -- The manager edits a day the crew member locked, which stays locked
+  PERFORM manager_upsert_rotation(pg_temp.id('c0'), '2040-01-01', '2040-01-06', 'off', 'crew_a', pg_temp.id('lockin'));
 
   -- Another manager, who didn't make the organisation, schedules their own days
   PERFORM pg_temp.act('m1');
@@ -139,6 +153,15 @@ BEGIN
   PERFORM set_config('role', 'postgres', true);
   UPDATE rotation_audit SET created_at = now() - interval '25 days' WHERE user_id = pg_temp.id('r0');
   DELETE FROM org_memberships WHERE org_id = pg_temp.id('so') AND user_id IN (pg_temp.id('r0'), pg_temp.id('x1'));
+
+  -- Someone who Locked in a past day and whose role has since ended. They're still in the
+  -- organisation. The row was written while they were aboard.
+  PERFORM pg_temp.act('h0');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked)
+  VALUES (pg_temp.id('hlock'), pg_temp.id('h0'), CURRENT_DATE - 30, CURRENT_DATE - 25, 'onboard', 'crew_a', true);
+  PERFORM set_config('role', 'postgres', true);
+  UPDATE rotation_audit SET created_at = now() - interval '25 days' WHERE user_id = pg_temp.id('h0');
+  UPDATE crew_assignments SET end_date = CURRENT_DATE - 10 WHERE user_id = pg_temp.id('h0');
 END $$;
 SQL
 
@@ -1582,10 +1605,10 @@ END $b$);
 SELECT pg_temp.expect('031 unlocked rows crew locked, all dates, and kept managers'' locks', $b$
 BEGIN
   PERFORM pg_temp.ok('a row crew or a partner locked is still locked: ' || (
-      SELECT string_agg(n, ', ') FROM unnest(ARRAY['lockin', 'past', 'partner', 'selflock', 'noaudit', 'rpast']) n
+      SELECT string_agg(n, ', ') FROM unnest(ARRAY['lockin', 'past', 'partner', 'xorg', 'selflock', 'noaudit', 'rpast', 'hlock']) n
        WHERE (SELECT locked FROM rotations WHERE id = pg_temp.id(n)) IS NOT FALSE),
     NOT EXISTS (SELECT 1 FROM rotations WHERE locked AND id IN (SELECT pg_temp.id(n)
-      FROM unnest(ARRAY['lockin', 'past', 'partner', 'selflock', 'noaudit', 'rpast']) n)));
+      FROM unnest(ARRAY['lockin', 'past', 'partner', 'xorg', 'selflock', 'noaudit', 'rpast', 'hlock']) n)));
   PERFORM pg_temp.ok('a manager''s lock was removed',
     (SELECT count(*) = 3 AND bool_and(locked) FROM rotations
       WHERE id IN (pg_temp.id('slock'), pg_temp.id('minsert'))
@@ -1608,6 +1631,16 @@ BEGIN
          OR (user_id = pg_temp.id('c0') AND start_date IN ('2040-09-01', '2040-12-10'))
          OR (user_id = pg_temp.id('m1') AND start_date = '2040-11-01')
          OR (user_id = pg_temp.id('x1') AND start_date = '2040-12-01')));
+END $b$);
+
+SELECT pg_temp.expect('the schedule still shows a past row 031 unlocked for someone whose role ended', $b$
+BEGIN
+  PERFORM pg_temp.as_user('m0');
+  PERFORM pg_temp.ok('the past row of someone whose role ended isn''t shown',
+    EXISTS (SELECT 1 FROM get_vessel_rotations(pg_temp.id('sv'), CURRENT_DATE - 90, CURRENT_DATE + 30)
+             WHERE rotation_id = pg_temp.id('hlock')));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('their past row is still locked', (SELECT NOT locked FROM rotations WHERE id = pg_temp.id('hlock')));
 END $b$);
 
 SELECT pg_temp.expect('the kept-history view still shows a past row 031 unlocked for a removed person', $b$
@@ -1633,15 +1666,15 @@ END $b$);
 -- ── Cleanup, then the result ────────────────────────────────────────────────
 BEGIN;
 SELECT set_config('request.jwt.claims', json_build_object('sub', pg_temp.id('m'))::text, true);
-DELETE FROM rotations WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0', 'm1', 'x1', 'x2']) n);
-DELETE FROM rotation_audit WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0', 'm1', 'x1', 'x2']) n);
-DELETE FROM partnerships WHERE inviter_id IN (pg_temp.id('c'), pg_temp.id('c0'));
-DELETE FROM crew_assignments WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'e', 'q', 'o', 'm0', 'c0', 'r0', 'm1', 'x1']) n);
+DELETE FROM rotations WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0', 'm1', 'x1', 'x2', 'h0', 'c2', 'p2']) n);
+DELETE FROM rotation_audit WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0', 'm1', 'x1', 'x2', 'h0', 'c2', 'p2']) n);
+DELETE FROM partnerships WHERE inviter_id IN (pg_temp.id('c'), pg_temp.id('c0'), pg_temp.id('c2'));
+DELETE FROM crew_assignments WHERE user_id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'e', 'q', 'o', 'm0', 'c0', 'r0', 'm1', 'x1', 'h0']) n);
 DELETE FROM crew_positions WHERE vessel_id IN (pg_temp.id('v'), pg_temp.id('v2'), pg_temp.id('v3'), pg_temp.id('sv'));
 DELETE FROM vessels WHERE id IN (pg_temp.id('v'), pg_temp.id('v2'), pg_temp.id('v3'), pg_temp.id('sv'));
 DELETE FROM org_memberships WHERE org_id IN (pg_temp.id('org'), pg_temp.id('org2'), pg_temp.id('org3'), pg_temp.id('so'), pg_temp.id('so2'));
 DELETE FROM organizations WHERE id IN (pg_temp.id('org'), pg_temp.id('org2'), pg_temp.id('org3'), pg_temp.id('so'), pg_temp.id('so2'));
-DELETE FROM auth.users WHERE id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0', 'm1', 'x1', 'x2']) n);
+DELETE FROM auth.users WHERE id IN (SELECT pg_temp.id(n) FROM unnest(ARRAY['m', 'c', 'p', 'e', 'm3', 'q', 'o', 'mgr2', 'm0', 'c0', 'p0', 'r0', 'm1', 'x1', 'x2', 'h0', 'c2', 'p2']) n);
 COMMIT;
 
 DO $$
