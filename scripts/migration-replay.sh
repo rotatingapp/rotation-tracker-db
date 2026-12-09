@@ -83,8 +83,7 @@ BEGIN
   INSERT INTO partnerships (inviter_id, invitee_id, invitee_email, status)
   VALUES (pg_temp.id('c0'), pg_temp.id('p0'), 'x05-p0-test@example.com', 'accepted');
 
-  -- The crew app: Lock in (future and past days), a piece of a split day marked as the
-  -- manager's, and a row the manager locks below
+  -- Rows from the crew app, including an old version's Lock in and split day
   PERFORM pg_temp.act('c0');
   INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, locked, requires_ack) VALUES
     (pg_temp.id('lockin'), pg_temp.id('c0'), '2040-01-01', '2040-01-05', 'off', 'crew_a', 'crew', true, false),
@@ -92,13 +91,13 @@ BEGIN
     (pg_temp.id('piece'), pg_temp.id('c0'), '2040-03-01', '2040-03-03', 'off', 'crew_a', 'manager', false, true),
     (pg_temp.id('slock'), pg_temp.id('c0'), '2040-02-01', '2040-02-05', 'onboard', 'crew_a', 'crew', false, false);
 
-  -- The partner adds a locked row
+  -- A row from the partner's account
   PERFORM pg_temp.act('p0');
   INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, locked)
   VALUES (pg_temp.id('partner'), pg_temp.id('c0'), '2040-04-01', '2040-04-05', 'off', 'crew_a', true);
 
-  -- The manager: locks the crew row, adds a locked row, Locks in their own days in the crew
-  -- app, and schedules their own days in management (one of them locked)
+  -- The manager's rows: a lock, a locked row, their own days from the crew app and from
+  -- management (one of them locked), and a day for the crew member
   PERFORM pg_temp.act('m0');
   PERFORM manager_set_rotation_lock(pg_temp.id('slock'), true);
   INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, locked)
