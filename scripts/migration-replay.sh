@@ -2087,8 +2087,8 @@ SQL
 # A role that ended before the person accepted gives their managers nothing: not in the
 # vessel schedule, and not in what's kept when they're removed. That covers roles from
 # while an invite was pending, and from before a declined invite was sent again. Roles
-# that ran on or after the day they accepted count, and a role still running that day
-# counts in full. Someone who accepts and is removed on the same day (UTC) keeps nothing.
+# that ran on or after the day they accepted count, a role that ended that very day
+# included, and a role still running that day counts in full. Someone who accepts and is removed on the same day (UTC) keeps nothing.
 # ---------------------------------------------------------------------------
 echo "==> Running X-06 fixture (only roles held while accepted count)..."
 
@@ -2152,13 +2152,13 @@ BEGIN
 END $$;
 
 -- m manages the vessel. a and b were pending and f is pending. c and d accepted 60 days
--- ago. e accepts today.
+-- ago. e accepts today. n and o accepted 60 days ago, and their roles ended that day (UTC).
 DO $$
 DECLARE v_id UUID; v_version UUID; v_who TEXT;
 BEGIN
   INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
   SELECT pg_temp.id(n), 'x06-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
-  FROM unnest(ARRAY['m', 'a', 'b', 'c', 'd', 'e', 'f']) n;
+  FROM unnest(ARRAY['m', 'a', 'b', 'c', 'd', 'e', 'f', 'n', 'o']) n;
   INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org'), 'X06 Org', pg_temp.id('m'));
   INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
     (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
@@ -2167,10 +2167,12 @@ BEGIN
     (pg_temp.id('org'), pg_temp.id('c'), 'crew', now() - interval '60 days'),
     (pg_temp.id('org'), pg_temp.id('d'), 'crew', now() - interval '60 days'),
     (pg_temp.id('org'), pg_temp.id('e'), 'crew', now()),
-    (pg_temp.id('org'), pg_temp.id('f'), 'crew', NULL);
+    (pg_temp.id('org'), pg_temp.id('f'), 'crew', NULL),
+    (pg_temp.id('org'), pg_temp.id('n'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('o'), 'crew', now() - interval '60 days');
   INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v'), pg_temp.id('org'), 'X06 Vessel');
   INSERT INTO crew_positions (id, vessel_id, title)
-  SELECT pg_temp.id(n), pg_temp.id('v'), 'X06 ' || n FROM unnest(ARRAY['pa', 'pb', 'pc', 'pc2', 'pd', 'pe', 'pf']) n;
+  SELECT pg_temp.id(n), pg_temp.id('v'), 'X06 ' || n FROM unnest(ARRAY['pa', 'pb', 'pc', 'pc2', 'pd', 'pe', 'pf', 'pn', 'po']) n;
   INSERT INTO crew_assignments (id, position_id, user_id, start_date, end_date) VALUES
     (pg_temp.id('role_a'), pg_temp.id('pa'), pg_temp.id('a'), CURRENT_DATE - 200, CURRENT_DATE - 100),
     (pg_temp.id('role_b'), pg_temp.id('pb'), pg_temp.id('b'), CURRENT_DATE - 50, NULL),
@@ -2179,6 +2181,9 @@ BEGIN
     (pg_temp.id('role_d'), pg_temp.id('pd'), pg_temp.id('d'), CURRENT_DATE - 100, CURRENT_DATE - 10),
     (pg_temp.id('role_e'), pg_temp.id('pe'), pg_temp.id('e'), CURRENT_DATE - 50, NULL),
     (pg_temp.id('role_f'), pg_temp.id('pf'), pg_temp.id('f'), CURRENT_DATE - 50, NULL);
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date, end_date)
+  SELECT pg_temp.id('role_' || w), pg_temp.id('p' || w), m.user_id, CURRENT_DATE - 100, (m.accepted_at AT TIME ZONE 'UTC')::date
+    FROM unnest(ARRAY['n', 'o']) w JOIN org_memberships m ON m.user_id = pg_temp.id(w);
   PERFORM pg_temp.rot('rot_a', 'a', -150, -140, 160);
   PERFORM pg_temp.rot('rot_b', 'b', -40, -30, 45);
   PERFORM pg_temp.rot('rot_c_old', 'c', -150, -140, 160);
@@ -2186,6 +2191,8 @@ BEGIN
   PERFORM pg_temp.rot('rot_d', 'd', -30, -20, 25);
   PERFORM pg_temp.rot('rot_e', 'e', -40, -30, 45);
   PERFORM pg_temp.rot('rot_f', 'f', -40, -30, 45);
+  PERFORM pg_temp.rot('rot_n', 'n', -80, -70, 85);
+  PERFORM pg_temp.rot('rot_o', 'o', -80, -70, 85);
 
   -- a and f accept today
   FOREACH v_who IN ARRAY ARRAY['a', 'f'] LOOP
@@ -2209,9 +2216,9 @@ BEGIN
   PERFORM pg_temp.as_user('b');
   PERFORM pg_temp.ok('accepting again failed', public.respond_to_org_invite(v_id, v_version, true) = 'accepted');
 
-  -- m removes c and e
+  -- m removes c, e and o
   PERFORM pg_temp.as_user('m');
-  DELETE FROM org_memberships WHERE org_id = pg_temp.id('org') AND user_id IN (pg_temp.id('c'), pg_temp.id('e'));
+  DELETE FROM org_memberships WHERE org_id = pg_temp.id('org') AND user_id IN (pg_temp.id('c'), pg_temp.id('e'), pg_temp.id('o'));
   PERFORM pg_temp.as_admin();
   PERFORM pg_temp.ok('b''s role wasn''t ended when they declined',
     (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_b')) = CURRENT_DATE - 1);
@@ -2240,6 +2247,18 @@ END $b$);
 SELECT pg_temp.expect('a role that ended after they accepted is still shown', $b$
 BEGIN
   PERFORM pg_temp.ok('the rotation isn''t shown', pg_temp.shown('rot_d'));
+END $b$);
+
+SELECT pg_temp.expect('a role that ended on the day they accepted is still shown', $b$
+BEGIN
+  PERFORM pg_temp.ok('the rotation isn''t shown', pg_temp.shown('rot_n'));
+END $b$);
+
+SELECT pg_temp.expect('a removed person''s role that ended on the day they accepted is kept', $b$
+BEGIN
+  PERFORM pg_temp.ok('the role wasn''t kept', EXISTS (
+    SELECT 1 FROM removed_crew_history WHERE assignment_id = pg_temp.id('role_o')));
+  PERFORM pg_temp.ok('the rotation isn''t shown', pg_temp.shown('rot_o'));
 END $b$);
 
 SELECT pg_temp.expect('a role still running when they accept counts in full', $b$
