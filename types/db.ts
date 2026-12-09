@@ -717,6 +717,10 @@ export type Database = {
         Args: { p_position_id: string }
         Returns: boolean
       }
+      has_kept_history: {
+        Args: { p_assignment_id: string; p_position_id: string }
+        Returns: boolean
+      }
       is_manager_of_user: {
         Args: { p_target_user_id: string }
         Returns: boolean
@@ -805,6 +809,14 @@ export type Database = {
       manager_delete_rotation: {
         Args: { p_rotation_id: string }
         Returns: undefined
+      }
+      manager_reassign_role: {
+        Args: {
+          p_assignment_id: string
+          p_position_id: string
+          p_start_date: string
+        }
+        Returns: string
       }
       manager_set_rotation_lock: {
         Args: { p_locked: boolean; p_rotation_id: string }
