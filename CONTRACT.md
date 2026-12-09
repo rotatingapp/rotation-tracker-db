@@ -13,7 +13,7 @@ The management app (`manage.rotationtracker.app`) reads from these crew-app-owne
 | Table | Columns Read | Access Method | Consumer Purpose |
 |-------|-------------|---------------|-----------------|
 | `rotations` | `id, user_id, start_date, end_date, rotation_type, crew_member, is_projected` | `get_vessel_rotations` SECURITY DEFINER RPC | Gantt display — reads vessel crew rotations for schedule rendering |
-| `rotations` | `id, user_id, start_date, end_date, rotation_type, crew_member, is_projected, locked, created_via, updated_at` | `manager_upsert_rotation`, `manager_delete_rotation` SECURITY DEFINER RPCs | Manager writes — read-before-write for overlap detection and lock checks |
+| `rotations` | `id, user_id, start_date, end_date, rotation_type, crew_member, is_projected, locked, created_via, updated_at` | `manager_upsert_rotation`, `manager_delete_rotation` SECURITY DEFINER RPCs | Manager writes — read-before-write for overlap detection and lock checks. From 031 they refuse a locked row with `RT423` (see "Locked and manager-scheduled rotations") |
 | `profiles` | `id, display_name, avatar_url` | `get_vessel_rotations`, `lookup_user_by_id`, `lookup_users_by_ids` SECURITY DEFINER RPCs | Crew member display names and avatars in Gantt and invite flows |
 | `auth.users` | `id, email` | `lookup_user_by_email`, `lookup_users_by_ids` via `JOIN auth.users u ON u.id = p.id` — SECURITY DEFINER RPCs | Email-based crew invite lookup; `u.email::text` cast required (B-08: `auth.users.email` is `varchar(255)`) |
 | `important_dates` | `id, user_id, date, label, priority, recur_yearly, created_by` | Direct SELECT — "Managers read important dates for assigned crew" RLS policy (migration 012, uses `is_manager_of_user`) | Smart projector inputs (`/year` workspace + `crew/[memberId]` loader, flag-gated) |
@@ -87,7 +87,8 @@ ID and reverses the whole save, or refuses and changes nothing (X-04 replay fixt
 - **Acknowledgements** aren't restored because managers can't write them. A crew dashboard
   that's already open may not ask for one again until it's reopened.
 - **Later changes:** any later write to one of the save's rotations blocks Undo, even if
-  that write has been undone. Undoing a newer save of the same rotation doesn't make the
+  that write has been undone. From 031, a write that only moved `updated_at` isn't recorded,
+  so it doesn't block Undo. Undoing a newer save of the same rotation doesn't make the
   older save undoable. A locked or partner onboard row that overlaps a restored one also
   blocks Undo if it changed after the save, even if it already overlapped.
 - **SQLSTATE `RT409`:** the schedule has changed, so nothing was saved or undone.
@@ -132,6 +133,26 @@ The membership trigger and `list_my_org_invites` use `org_memberships.invited_by
 | Editing a rotation | `manager_upsert_rotation` raises `RT409` and changes nothing, its acknowledgement included, if the rotation is gone or belongs to someone else. A successful edit still clears its acknowledgement. |
 | Acknowledgements | In `manager_apply_rotation_batch`, a rotation's own `requires_ack` is used instead of `p_requires_ack`. Send it for days that haven't changed. |
 | Errors | Save, Undo and delete errors never include a user ID. |
+| Kept history and 031 | The kept history ignores the audit rows of 031's one-off clean-up (actor `00000000-0000-0000-0000-000000000031`), so rows it unlocked still show. |
+
+---
+
+## Locked and manager-scheduled rotations (migration 031)
+
+Only managers lock and unlock. While someone has a manager, locked days and days a manager
+scheduled are the manager's to change.
+
+| What | How it works |
+|------|--------------|
+| Locking | Only `manager_set_rotation_lock(p_rotation_id, p_locked)`. Managers can lock their own rows too. Nobody can lock or unlock with a direct write. |
+| `is_managed_crew(p_user_id uuid) → boolean` | True when that person has a current role (`crew_assignments.end_date` NULL or today or later) on a vessel of an organisation where their membership is accepted and an accepted manager or vessel admin exists (which can be the person themselves). It only answers for the caller and the caller's partner (`get_partner_id()`), and is `false` for anyone else or with no sign-in. Signed-in users can call it; the crew app uses it. |
+| Read-only for crew and partners | A row is the manager's while `is_managed_crew(owner)` is true and the row is `locked` or `created_via = 'manager'`. That includes a manager's or purser's own days scheduled in management. Once nobody manages the owner, those rows are theirs to edit and delete, but they keep `locked` and `created_via` as they are. |
+| Direct writes never raise because of these rules | A direct `INSERT` never creates a locked row, a manager-marked row or one waiting for an acknowledgement: a new row marked `created_via = 'manager'` is skipped while the owner is managed, and any other new row is saved with `created_via = 'crew'`, `locked = false`, `requires_ack = false`. An `UPDATE` (or upsert) of a row the manager holds keeps the server's copy: if it differed, `updated_at` moves so the device downloads that copy again; if not, nothing is written. On any other row, `id`, `user_id`, `created_via`, `locked` and `requires_ack` keep their values and everything else can change. `DELETE` of a row the manager holds affects 0 rows. Apps must re-read the server's copy rather than trust what they sent. |
+| Who can write directly | The owner and their partner can insert and update; only the owner can delete. Managers can't write rotations directly at all: management uses the manager functions only. |
+| `RT423` | `manager_delete_rotation`, and `manager_upsert_rotation` when editing an existing row, raise `'Rotation is locked: unlock it first'` with SQLSTATE `RT423` for a locked row. It comes after the access check, so only that person's managers see it. Unlock with `manager_set_rotation_lock`, then edit or delete. The batch save still refuses locked rows with its own `P0001` error. |
+| Reset All | Deleting by `user_id` and `is_projected` leaves the rows the manager holds on the server (while the person is managed). The crew app should keep them on the device too. |
+| Audit log | An update that only moved `updated_at` isn't recorded (it doesn't block Undo or hide kept history). |
+| One-off clean-up | 031 unlocked every locked row that no manager had locked, and set `created_via = 'crew'` (with `requires_ack = false`) on rows the person added themselves that were marked as the manager's, when that person has never managed. Its audit rows have actor and batch `00000000-0000-0000-0000-000000000031`, a made-up user nobody can sign in as. Management may want to label it rather than show the ID. |
 
 ---
 
@@ -197,8 +218,8 @@ These columns were added to `rotations` by migration 009 for manager rotation wr
 
 | Column | Table | Default | Cross-app impact |
 |--------|-------|---------|-----------------|
-| `locked` | `rotations` | `false` | Crew app reads `locked` to display lock state in rotation UI — **crew app IS a reader of this column** (see row 2 of Management reads table above) |
-| `created_via` | `rotations` | `'crew'` | Management app distinguishes crew-authored vs manager-authored rotations; crew app reads it since Phase 5 (2026-06-11) for manager attribution in DayPopup, the manager-locked calendar border, and TOAST-05 manager-rotation toasts |
+| `locked` | `rotations` | `false` | Crew app reads `locked` to display lock state in rotation UI — **crew app IS a reader of this column** (see row 2 of Management reads table above). From 031 only `manager_set_rotation_lock` changes it; direct writes never do (see "Locked and manager-scheduled rotations") |
+| `created_via` | `rotations` | `'crew'` | Management app distinguishes crew-authored vs manager-authored rotations; crew app reads it since Phase 5 (2026-06-11) for manager attribution in DayPopup, the manager-locked calendar border, and TOAST-05 manager-rotation toasts. From 031 only the manager functions set `'manager'`; direct writes never change it |
 
 ---
 
