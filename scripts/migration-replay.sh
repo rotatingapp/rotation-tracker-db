@@ -1334,6 +1334,30 @@ BEGIN
     (SELECT NOT locked AND NOT requires_ack AND created_via = 'crew' FROM rotations WHERE id = pg_temp.id('new2')));
 END $b$);
 
+-- An upload of a row that's already here goes on to the update rules, so it must hold the
+-- row until it's saved: otherwise a delete of that row at the same moment would let the
+-- upload through as a new row, as sent. One session can't race, so this checks that the
+-- row is held (its xmax) once the upload is past the guard.
+SELECT pg_temp.expect('an upload of a row that''s here holds the row, so a delete at the same moment can''t make it a new locked row', $b$
+DECLARE v_before TEXT := (SELECT xmax::text FROM rotations WHERE id = pg_temp.id('copen'));
+        v_row JSONB := jsonb_build_array(
+          pg_temp.changed('copen', '{"locked":true,"created_via":"manager","requires_ack":true}'));
+        v_got TEXT;
+BEGIN
+  CREATE FUNCTION public.x05_probe() RETURNS trigger LANGUAGE plpgsql AS $p$
+  BEGIN
+    RAISE EXCEPTION '%', (SELECT xmax FROM public.rotations WHERE id = NEW.id) USING ERRCODE = 'X05PR';
+  END $p$;
+  CREATE TRIGGER rotations_guard_zz_probe BEFORE INSERT ON public.rotations
+    FOR EACH ROW EXECUTE FUNCTION public.x05_probe();
+  PERFORM pg_temp.as_user('c');
+  v_got := pg_temp.err(format('SELECT pg_temp.upload(%L)', v_row));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the upload didn''t reach the probe: ' || v_got, v_got LIKE 'X05PR %');
+  PERFORM pg_temp.ok('nobody held the row while the upload decided (xmax ' || v_got || ', before ' || v_before || ')',
+    v_got NOT IN ('X05PR ' || v_before, 'X05PR 0'));
+END $b$);
+
 SELECT pg_temp.expect('crew deletes and Reset All keep locked and manager rows', $b$
 DECLARE v_n INT;
 BEGIN

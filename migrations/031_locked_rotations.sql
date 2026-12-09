@@ -93,8 +93,11 @@ BEGIN
   END IF;
 
   IF TG_OP = 'INSERT' THEN
-    -- An upload of a row that's already here: ON CONFLICT goes on to the UPDATE rules below
-    IF EXISTS (SELECT 1 FROM public.rotations r WHERE r.id = NEW.id) THEN
+    -- An upload of a row that's already here: ON CONFLICT goes on to the UPDATE rules below.
+    -- Hold the row until this write ends, so it can't be deleted in between and saved as a
+    -- new row as sent. If it was deleted first, it isn't found and is saved as a new row.
+    PERFORM 1 FROM public.rotations r WHERE r.id = NEW.id FOR KEY SHARE;
+    IF FOUND THEN
       RETURN NEW;
     END IF;
     -- A new row marked as the manager's (an old app's piece of a manager's day): while the
