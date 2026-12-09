@@ -196,6 +196,16 @@ INSERT INTO removed_crew_history (assignment_id, org_id, until)
 VALUES (md5('g033-r')::uuid, md5('g033-org')::uuid, CURRENT_DATE - 1);
 SQL
 
+read -r -d '' GUARD_033_DELETE_POLICY <<'SQL' || true
+-- expect: 033: vessels has another delete policy
+CREATE POLICY "G033 delete" ON public.vessels FOR DELETE TO authenticated USING (false);
+SQL
+
+read -r -d '' GUARD_033_ALL_POLICY <<'SQL' || true
+-- expect: 033: vessels has another delete policy
+CREATE POLICY "G033 all" ON public.vessels FOR ALL TO authenticated USING (false);
+SQL
+
 # What a refused migration mustn't change
 db_shape() {
   psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 --tuples-only --no-align -c \
@@ -231,6 +241,8 @@ for migration in "$REPO_ROOT"/migrations/*.sql; do
   if [[ "$(basename "$migration")" == 033_* ]]; then
     check_guard "two vessels in one organisation" "$GUARD_033_TWO_VESSELS" "$migration"
     check_guard "a kept role that's still current" "$GUARD_033_OPEN_KEPT" "$migration"
+    check_guard "another delete policy on vessels" "$GUARD_033_DELETE_POLICY" "$migration"
+    check_guard "a policy for every command on vessels" "$GUARD_033_ALL_POLICY" "$migration"
   fi
   echo "    Applying: $(basename "$migration")"
   psql "$LOCAL_DB_URL" -v ON_ERROR_STOP=1 -f "$migration"

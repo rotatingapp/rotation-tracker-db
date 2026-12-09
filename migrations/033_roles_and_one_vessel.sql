@@ -24,8 +24,9 @@
 -- 031 and 032 behave as before.
 --
 -- Needs 032. Run as one transaction. It changes nothing if an organisation has more than one
--- vessel, or if a kept role is still current. If it times out, nothing has changed: run it
--- again.
+-- vessel, if a kept role is still current, or if vessels has a delete policy other than
+-- "Managers can delete vessels" (a FOR ALL policy counts). If it times out, nothing has
+-- changed: run it again.
 DO $$
 BEGIN
   IF to_regprocedure('public.clear_my_rotations(boolean)') IS NULL THEN
@@ -40,6 +41,14 @@ BEGIN
      WHERE ca.end_date IS NULL OR ca.end_date >= CURRENT_DATE
   ) THEN
     RAISE EXCEPTION '033: a kept role is still current, so nothing was changed';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_policy p
+     WHERE p.polrelid = 'public.vessels'::regclass
+       AND p.polcmd IN ('d', '*')
+       AND p.polname <> 'Managers can delete vessels'
+  ) THEN
+    RAISE EXCEPTION '033: vessels has another delete policy, so nothing was changed';
   END IF;
 END;
 $$;
