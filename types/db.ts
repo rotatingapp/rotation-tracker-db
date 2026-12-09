@@ -402,6 +402,8 @@ export type Database = {
           default_timezone: string | null
           display_name: string | null
           id: string
+          projections_cleared_at: string | null
+          rotations_cleared_at: string | null
           settings: Json | null
           updated_at: string | null
         }
@@ -412,6 +414,8 @@ export type Database = {
           default_timezone?: string | null
           display_name?: string | null
           id: string
+          projections_cleared_at?: string | null
+          rotations_cleared_at?: string | null
           settings?: Json | null
           updated_at?: string | null
         }
@@ -421,6 +425,8 @@ export type Database = {
           default_timezone?: string | null
           display_name?: string | null
           id?: string
+          projections_cleared_at?: string | null
+          rotations_cleared_at?: string | null
           settings?: Json | null
           updated_at?: string | null
         }
@@ -682,6 +688,7 @@ export type Database = {
         Returns: boolean
       }
       can_bootstrap_org: { Args: { p_org_id: string }; Returns: boolean }
+      clear_my_rotations: { Args: { p_projected: boolean }; Returns: string }
       create_link_code: { Args: Record<PropertyKey, never>; Returns: string }
       dissolve_partnership: {
         Args: Record<PropertyKey, never>
@@ -827,6 +834,10 @@ export type Database = {
           p_invite_version: string
           p_membership_id: string
         }
+        Returns: string
+      }
+      rotation_clear_time: {
+        Args: { p_projected: boolean; p_user_id: string }
         Returns: string
       }
     }
