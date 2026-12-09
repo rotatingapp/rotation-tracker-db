@@ -1854,7 +1854,8 @@ BEGIN
   PERFORM pg_temp.upload(jsonb_build_array(                          -- one batch, mixed
     pg_temp.row('b_stale', 'c', false, v_old, v_old),
     pg_temp.row('b_new', 'c', false, v_new, v_new),
-    pg_temp.row('b_piece', 'c', false, v_old, v_new)));
+    pg_temp.row('b_piece', 'c', false, v_old, v_new),
+    pg_temp.row('b_made', 'c', false, v_new, v_old)));             -- made after it, older change time
   PERFORM pg_temp.act('p');
   PERFORM pg_temp.up('partners', 'c', false, v_old, v_old);          -- through the partner's sign-in
   PERFORM pg_temp.act('u');
@@ -1865,7 +1866,7 @@ BEGIN
   IF pg_temp.has('offline') THEN v_fail := v_fail || 'an upload added a row from before the clear'::text; END IF;
   IF pg_temp.has('nullproj') THEN v_fail := v_fail || 'an upload put back a row with no is_projected value'::text; END IF;
   IF pg_temp.has('b_stale') THEN v_fail := v_fail || 'a batch upload added a row from before the clear'::text; END IF;
-  IF NOT pg_temp.has('b_new') OR NOT pg_temp.has('b_piece') THEN
+  IF NOT pg_temp.has('b_new') OR NOT pg_temp.has('b_piece') OR NOT pg_temp.has('b_made') THEN
     v_fail := v_fail || 'a batch upload skipped a row from after the clear'::text;
   END IF;
   IF pg_temp.has('partners') THEN v_fail := v_fail || 'the partner put back a row from before the clear'::text; END IF;
