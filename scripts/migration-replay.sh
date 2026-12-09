@@ -1979,6 +1979,13 @@ BEGIN
     IF v_again IS DISTINCT FROM v_far OR pg_temp.cleared('c', 'rotations_cleared_at') IS DISTINCT FROM v_far THEN
       v_fail := v_fail || 'a later clear moved the time back'::text;
     END IF;
+    UPDATE profiles SET projections_cleared_at = v_far WHERE id = pg_temp.id('c');
+    PERFORM pg_temp.act('c');
+    v_again := pg_temp.clear(true);
+    PERFORM pg_temp.act('postgres');
+    IF v_again IS DISTINCT FROM v_far OR pg_temp.cleared('c', 'projections_cleared_at') IS DISTINCT FROM v_far THEN
+      v_fail := v_fail || 'a later clear of projections moved the time back'::text;
+    END IF;
     IF NOT pg_temp.has('others') OR NOT pg_temp.has('p_own') OR NOT pg_temp.has('p_own2') THEN
       v_fail := v_fail || 'a clear removed another person''s row'::text;
     END IF;
