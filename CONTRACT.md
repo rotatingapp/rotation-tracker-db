@@ -150,9 +150,27 @@ scheduled are the manager's to change.
 | Direct writes never raise because of these rules | A direct `INSERT` never creates a locked row, a manager-marked row or one waiting for an acknowledgement: a new row marked `created_via = 'manager'` is skipped while the owner is managed, and any other new row is saved with `created_via = 'crew'`, `locked = false`, `requires_ack = false`. An `UPDATE` (or upsert) of a row the manager holds keeps the server's copy: if it differed, `updated_at` moves so the device downloads that copy again; if not, nothing is written. On any other row, `id`, `user_id`, `created_via`, `locked` and `requires_ack` keep their values and everything else can change. `DELETE` of a row the manager holds affects 0 rows. Apps must re-read the server's copy rather than trust what they sent. |
 | Who can write directly | The owner and their partner can insert and update; only the owner can delete. Managers can't write rotations directly at all: management uses the manager functions only. |
 | `RT423` | `manager_delete_rotation`, and `manager_upsert_rotation` when editing an existing row, raise `'Rotation is locked: unlock it first'` with SQLSTATE `RT423` for a locked row. It comes after the access check, so only that person's managers see it. Unlock with `manager_set_rotation_lock`, then edit or delete. The batch save still refuses locked rows with its own `P0001` error. |
-| Reset All | Deleting by `user_id` and `is_projected` leaves the rows the manager holds on the server (while the person is managed). The crew app should keep them on the device too. |
+| Reset All | Deleting by `user_id` and `is_projected` leaves the rows the manager holds on the server (while the person is managed). The crew app should keep them on the device too. From 032 Reset All uses `clear_my_rotations`, which deletes the same rows (see "Reset All and clear times"). |
 | Audit log | An update that only moved `updated_at` isn't recorded (it doesn't block Undo or hide kept history). |
 | One-off clean-up | 031 unlocked every locked row that no manager had locked, and set `created_via = 'crew'` (with `requires_ack = false`) on rows the person added themselves that were marked as the manager's, when that person has never managed. Its audit rows have actor and batch `00000000-0000-0000-0000-000000000031`, a made-up user nobody can sign in as. Management may want to label it rather than show the ID. |
+
+---
+
+## Reset All and clear times (migration 032): crew app only
+
+Reset All is timed by the server's clock, so rows it removed stay removed whichever device
+still has a copy.
+
+| What | How it works |
+|------|--------------|
+| `clear_my_rotations(p_projected boolean) → timestamptz` | Deletes the caller's rows of one type, the same rows 031's delete policy lets them delete (so rows the manager holds stay while they're managed). A row with no `is_projected` value counts as confirmed. Saves the server's time, to the millisecond, in the profile column for that type and returns it. The time never moves back: a later clear keeps the later time. Raises `42501` when nobody is signed in or `p_projected` is NULL. Signed-in users can call it. |
+| `profiles.rotations_cleared_at`, `profiles.projections_cleared_at` | NULL until the person first clears that type with the function. Only `clear_my_rotations` writes them: a direct insert, update or upsert of a profile keeps them as they are, and the settings upload still saves its settings. The person and their partner can read them through the profiles select policy. Managers don't see them: the lookup functions return fixed columns. |
+| Direct writes after a clear | A direct `INSERT` (or upsert) of a row that isn't on the server is skipped without an error when both its `created_at` and `updated_at` are before its owner's clear time for its type (strictly earlier). This applies to the owner's and their partner's direct writes. Rows already on the server are updated as before, whatever their times. The manager functions, Undo and the service role aren't affected. Apps must re-read the server's copy rather than trust what they sent. |
+| `rotation_clear_time(p_user_id uuid, p_projected boolean) → timestamptz` | The owner's clear time for one type, for the caller or their partner, and NULL for anyone else. The direct-write rule above uses it. It holds the owner's profile until the write ends, so a clear and an upload of the same person's rows wait for each other. A profile upsert that sets `id` waits for that hold too, briefly. |
+| Other deletes | Clear Future, Clear Last and single deletes keep using direct deletes and set no clear time. |
+| Crew devices | A device should treat a row as cleared when both its times are before the server's clear time for its type, and re-date rows it made while the clear was running so they aren't treated as cleared. Rows the manager holds that are older than a clear are ones the clear kept, so devices should keep showing them. |
+| Older crew versions | They delete directly and keep their clear time in the settings JSON only. 032 doesn't change that: those clears set no server time. Their uploads follow the direct-write rule once the person has cleared with the function. |
+| Management | Nothing to change. Its writes go through the manager functions. A manager write that overlaps a crew clear by under a second can restore a row the crew app then hides; this is accepted. |
 
 ---
 
