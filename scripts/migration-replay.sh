@@ -70,7 +70,8 @@ BEGIN
     (pg_temp.id('so'), pg_temp.id('p0'), 'crew', now()),
     (pg_temp.id('so'), pg_temp.id('h0'), 'crew', now()),
     (pg_temp.id('so'), pg_temp.id('c2'), 'crew', now()),
-    (pg_temp.id('so2'), pg_temp.id('p2'), 'manager', now());
+    (pg_temp.id('so2'), pg_temp.id('p2'), 'manager', now()),
+    (pg_temp.id('so2'), pg_temp.id('m1'), 'crew', now());
   INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('sv'), pg_temp.id('so'), 'X05 Seed Vessel');
   INSERT INTO crew_positions (id, vessel_id, title) VALUES
     (pg_temp.id('spc'), pg_temp.id('sv'), 'X05 Seed Deck'),
@@ -124,9 +125,12 @@ BEGIN
   -- The manager edits a day the crew member locked, which stays locked
   PERFORM manager_upsert_rotation(pg_temp.id('c0'), '2040-01-01', '2040-01-06', 'off', 'crew_a', pg_temp.id('lockin'));
 
-  -- Another manager, who didn't make the organisation, schedules their own days
+  -- Another manager, who didn't make the organisation and is crew in another, schedules
+  -- their own days and adds a locked day for the crew member
   PERFORM pg_temp.act('m1');
   PERFORM manager_upsert_rotation(pg_temp.id('m1'), '2040-11-01', '2040-11-05', 'onboard', 'crew_a');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via, locked)
+  VALUES (pg_temp.id('m1lock'), pg_temp.id('c0'), '2040-11-10', '2040-11-12', 'off', 'crew_a', 'manager', true);
 
   -- A manager schedules their own days and someone else's, then leaves
   PERFORM pg_temp.act('x1');
@@ -1610,8 +1614,8 @@ BEGIN
     NOT EXISTS (SELECT 1 FROM rotations WHERE locked AND id IN (SELECT pg_temp.id(n)
       FROM unnest(ARRAY['lockin', 'past', 'partner', 'xorg', 'selflock', 'noaudit', 'rpast', 'hlock']) n)));
   PERFORM pg_temp.ok('a manager''s lock was removed',
-    (SELECT count(*) = 3 AND bool_and(locked) FROM rotations
-      WHERE id IN (pg_temp.id('slock'), pg_temp.id('minsert'))
+    (SELECT count(*) = 4 AND bool_and(locked) FROM rotations
+      WHERE id IN (pg_temp.id('slock'), pg_temp.id('minsert'), pg_temp.id('m1lock'))
          OR (user_id = pg_temp.id('m0') AND start_date = '2040-08-01')));
   PERFORM pg_temp.ok('the clean-up isn''t recorded as the made-up user in its own batch',
     EXISTS (SELECT 1 FROM rotation_audit WHERE rotation_id = pg_temp.id('lockin') AND action = 'UPDATE'
