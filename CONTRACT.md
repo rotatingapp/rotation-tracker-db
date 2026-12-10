@@ -30,7 +30,7 @@ The crew app (`rotationtracker.app`) reads from these management-app-owned table
 | Table | Columns Read | Access Method | Consumer Purpose |
 |-------|-------------|---------------|-----------------|
 | `org_events` | `id, vessel_id, event_type, title, start_date, end_date, description, color, updated_at` | Direct SELECT (RLS: current role in an accepted organisation, 026) | Calendar overlay, events list display, and TOAST-02 change detection (`updated_at` stamp comparison across syncs) |
-| `org_memberships` | `id, org_id, user_id, role, accepted_at` | Direct SELECT (RLS: own membership) | Org context hydration — determines which org/vessel the crew member belongs to |
+| `org_memberships` | `id, org_id, user_id, role, accepted_at, manager_access_paused_at` | Direct SELECT (RLS: own membership) | Org context hydration — determines which org/vessel the crew member belongs to. From 034, `manager_access_paused_at` is the Manager access switch (see "Manager access switch and leaving") |
 | `crew_assignments` | `id, position_id, user_id, start_date, end_date` | Direct SELECT (RLS: own role in an accepted organisation, 026) | Active assignment detection — determines which position the crew member is in |
 | `crew_positions` | `id, vessel_id, title, is_rotating, rotation_pair_id, sort_order` | Via `crew_assignments` JOIN | Position title display; `is_rotating` and `rotation_pair_id` determine partner pairing |
 | `vessels` | `id, org_id, name, vessel_type` | Via `org_memberships` JOIN | Vessel name display in crew UI |
@@ -191,6 +191,50 @@ still has a copy.
 
 ---
 
+## Manager access switch and leaving (migration 034)
+
+Each accepted crew membership has a Manager access switch. Only the crew member changes it.
+
+| What | How it works |
+|------|--------------|
+| `org_memberships.manager_access_paused_at` | NULL means on: the organisation's managers have 027's access. A time means off since then. Only an accepted membership that isn't a manager or vessel admin can be off (constraint `manager_access_only_for_accepted_crew`), so a pending invite is always on and accepting starts on. Apps can't write it directly: use `set_manager_access`. The person and the organisation's managers can read it. |
+| `set_manager_access(p_org_id uuid, p_on boolean) → timestamptz` | Turns the caller's own switch in that organisation on (returns NULL) or off (returns the time it went off). Off when it's already off keeps the first time. `RT409` if the caller has no accepted crew membership there, including a manager's own membership; `42501` with no sign-in or a NULL argument. Signed-in users only. |
+| The cut-off | The last day managers see is the day before the pause, as a UTC date: `(manager_access_paused_at AT TIME ZONE 'UTC')::date - 1`. Both apps should show that date, not one worked out from the phone's time zone. |
+| While it's off: direct reads | `is_manager_of_user` is false for the person, so managers read none of their `rotations`, `rotation_audit`, `rotation_acks`, `important_dates` or `share_links`, and realtime sends them nothing. The person and their partner read everything as before. |
+| While it's off: manager writes | Every manager function refuses the person (`Not authorized`), all-or-nothing: save, bulk, batch, Undo, delete, lock, unlock and important dates. Reassign, End role and removal still work. |
+| While it's off: `get_vessel_rotations` | Returns the person's confirmed rows that start by the cut-off, cut to end there, plus rows a manager scheduled or locked (`created_via = 'manager'` or `locked`) at full length. Either kind is left out if anyone wrote to it on or after the pause day (UTC), going by `rotation_audit`. Never projections. Management should show the person's row as read-only. |
+| While it's off: partner checks | Only the person's onboard days that a manager scheduled or locked count in the partner-pair check, and only those can appear in its error. |
+| While it's off: crew side | Nothing changes for the crew member: `is_managed_crew` is unchanged, so days a manager scheduled or locked stay the manager's (031). |
+| Share links | Separate from the switch: a share link keeps working while it's off. To stop an existing link, the person makes a new one. |
+| `leave_organisation(p_org_id uuid) → boolean` | Deletes the caller's own accepted crew membership, like a manager removing them: roles end yesterday, future roles are deleted and the past is kept (025, 030, 033). Returns false for a manager's membership, a pending invite or no membership; `42501` with no sign-in or a NULL argument. Signed-in users only. Afterwards the days a manager scheduled or locked are the person's to change. |
+| Removed or left while off | What's kept stops at the cut-off, if that's earlier than the day before removal. |
+| Other organisations | The switch is per organisation. Accepting another organisation's invite gives that organisation's managers the usual access, whatever the switch says elsewhere. |
+| Management | Select the new column to show "Access paused since {date}". Treat a paused person as read-only, not as gone. |
+
+---
+
+## Agreed locks (migration 035): crew app only
+
+A person, or both people in a partner link, can lock a date range of their confirmed days.
+It's separate from the manager's `rotations.locked`. Managers can't read it and aren't
+stopped by it, so management has nothing to change.
+
+| What | How it works |
+|------|--------------|
+| `agreed_locks` | One row per person per lock: `id, group_id, user_id, start_date, end_date, locked_by, locked_at, unlocked_by, unlocked_at, updated_at`. Both rows of a pair lock share `group_id`. An active lock has `unlocked_at` NULL. Unlocked rows stay, so the other person's app can show who unlocked it. The person and their current partner can read it; nobody can write it directly; anon gets `42501`, not an empty list. |
+| `lock_agreed_range(p_start_date date, p_end_date date) → setof agreed_locks` | Locks the range for the caller and their partner, if they have one, and returns the new rows. At most 366 days, and past dates are allowed. `RT409` if it overlaps an active lock of either person (`'Already locked: X to Y'`) or the partner link changed while it ran; `22023` for a missing or bad range; `42501` with no sign-in. Signed-in users only. |
+| `unlock_agreed_range(p_group_id uuid) → setof agreed_locks` | Unlocks the group's active rows of the caller and their current partner, setting `unlocked_by` to the caller, and returns them. Returns no rows, without an error, if there was nothing to unlock. Signed-in users only. |
+| `agreed_lock_ranges(p_user_id uuid) → table(start_date, end_date)` | A person's active ranges, for the caller or their partner, and nothing for anyone else. The rules below use it. |
+| Direct writes on locked days | For a person with an active lock, direct writes (the owner's and their partner's) never raise because of it. A new confirmed row that overlaps the range is skipped. A change keeps the server's copy, with a new `updated_at`, if it would change which of the row's days are in the range, or any other field of a row with days in it; days outside the range can change. A delete of a confirmed row that overlaps the range affects 0 rows. Projections are never locked. Apps must re-read the server's copy rather than trust what they sent. |
+| Splitting rows | Keep the original `id` on the piece that holds the locked days. A row can't be split into two pieces that both hold locked days: the second piece is a new row on locked days, so it's skipped. |
+| Reset All | `clear_my_rotations(false)` keeps confirmed rows that overlap an active lock, and moves `updated_at` to now on any it kept that were last changed before the time it returns, so devices don't treat them as cleared. It never moves a row's `updated_at` back. The audit log skips that change. |
+| Not a manager lock | It never sets `locked` or `created_via`, and `is_managed_crew`, the manager functions, Undo and `get_vessel_rotations` ignore it. |
+| Partner links | When a link ends, each person keeps their own row and can still unlock it. A later partner can read and unlock it too, and sees the earlier partner only as an id in `locked_by` or `unlocked_by`. |
+| Accounts | Deleting an account deletes its lock rows and clears its id from other rows' `locked_by` and `unlocked_by`. |
+| Older crew versions | They don't know about locks, so their writes on locked days snap back at the next download as above. A split they make of a row that runs into the range can leave an extra row on the day they painted. |
+
+---
+
 ## Schengen settings (migration 028): crew app only
 
 `schengen_settings` has one row per user with their nationality, permit, visa and trips. **Only the owner can use it.** Never let managers, partners or share links read it, use it in a function that bypasses row security, or add it to the realtime publication. The service role has no access either.
@@ -213,6 +257,7 @@ RLS-scoped — subscribers only receive rows they can SELECT.
 | `org_events` | `vessel_id=eq.<vessel>` | New/changed vessel events overlay live |
 | `important_dates` | `user_id=eq.<self>` | Manager-authored dates (migration 018 RPCs) land live in the member's Settings |
 | `rotation_acks` | manager-side: `user_id=eq.<member>` | Ack states update live on the manager's open views (migration 020) |
+| `agreed_locks` | none (RLS limits it to the person and their partner) | Locks and unlocks appear on both partners' phones (migration 035, which adds it to the publication) |
 
 Membership is codified idempotently in `migrations/019_realtime_publication.sql`
 (`rotations` was originally added via the dashboard). Any new table that gains a crew
@@ -285,6 +330,6 @@ Revisit after ~30 days (early August 2026) and drop the ones still at zero:
 
 ---
 
-*Last updated: 2026-12-09*
+*Last updated: 2026-12-10*
 *Schema repo: `rotation-tracker-db` (git submodule at `./db` in both apps)*
 *Supabase project: `yuhdlfnvxhgeyemfmyjo.supabase.co`*
