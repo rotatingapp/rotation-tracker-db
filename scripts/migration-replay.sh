@@ -2,7 +2,7 @@
 # migration-replay.sh
 #
 # Applies all migrations to a local Supabase instance and runs fixture
-# assertions P-02, P-04, X-01 to X-12 and R9-6, plus the SEC-01 grant check.
+# assertions P-02, P-04, X-01 to X-13 and R9-6, plus the SEC-01 grant check.
 # Once the migrations apply, every check runs even if one fails. Any failure
 # still makes the script exit with an error. Just before 031, it adds the rows
 # X-05 uses to check 031's one-off clean-ups. Just before 033, it checks that 033
@@ -3653,6 +3653,546 @@ SELECT 'X12_OK';
 SQL
 
 # ---------------------------------------------------------------------------
+# X-13 Fixture: agreed locks (035)
+#
+# A person, or both people in a partner link, can lock a date range of their confirmed
+# days. Only lock_agreed_range and unlock_agreed_range write agreed_locks; the person and
+# their partner read it. While a range is locked, direct writes (the crew app and partners)
+# can't add, change, delete or clear confirmed days in it: as 031 does, they keep the
+# server's copy or are skipped. Projections are never locked. It's a separate marker from
+# the manager's lock: managers never see it and are never stopped by it.
+# ---------------------------------------------------------------------------
+echo "==> Running X-13 fixture (agreed locks)..."
+
+run_fixture "X-13" X13_OK "agreed-locked days can't be changed by direct writes until unlocked" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x13_failed (ord SERIAL, label TEXT, detail TEXT);
+
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x13-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_anon() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', '', true);
+  PERFORM set_config('role', 'anon', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+-- Runs a statement as the current user: 'ok', or the SQLSTATE and message it raised
+CREATE FUNCTION pg_temp.try(p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE p_sql;
+  RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE || ' ' || SQLERRM;
+END $$;
+
+-- The number of rows a statement returns, run as the current user
+CREATE FUNCTION pg_temp.n(p_sql TEXT) RETURNS INT LANGUAGE plpgsql AS $$
+DECLARE v INT;
+BEGIN
+  EXECUTE 'SELECT count(*)::int FROM (' || p_sql || ') q' INTO v;
+  RETURN v;
+END $$;
+
+CREATE FUNCTION pg_temp.d(p INT) RETURNS DATE LANGUAGE sql AS $$ SELECT CURRENT_DATE + p $$;
+
+-- A row as it is on the server, read as the database owner
+CREATE FUNCTION pg_temp.rot(p_key TEXT) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT to_jsonb(r) FROM public.rotations r WHERE r.id = pg_temp.id(p_key)
+$$;
+
+-- Adds a row as a user (p_by) for its owner (p_for); true if it was saved
+CREATE FUNCTION pg_temp.add(p_by TEXT, p_key TEXT, p_for TEXT, p_start INT, p_end INT, p_projected BOOLEAN DEFAULT false)
+RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE v BOOLEAN;
+BEGIN
+  PERFORM pg_temp.as_user(p_by);
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected)
+  VALUES (pg_temp.id(p_key), pg_temp.id(p_for), pg_temp.d(p_start), pg_temp.d(p_end), 'off', 'crew_a', p_projected);
+  PERFORM pg_temp.as_admin();
+  SELECT EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id(p_key)) INTO v;
+  RETURN v;
+END $$;
+
+-- Changes a row as a user; true if the server kept its copy (dated now), false if the
+-- change was saved
+CREATE FUNCTION pg_temp.kept(p_by TEXT, p_key TEXT, p_set TEXT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE v_before JSONB; v_after JSONB;
+BEGIN
+  PERFORM pg_temp.as_admin();
+  v_before := pg_temp.rot(p_key);
+  PERFORM set_config('session_replication_role', 'replica', true);
+  UPDATE rotations SET updated_at = now() - interval '1 day' WHERE id = pg_temp.id(p_key);
+  PERFORM set_config('session_replication_role', 'origin', true);
+  PERFORM pg_temp.as_user(p_by);
+  EXECUTE format('UPDATE rotations SET %s WHERE id = %L', p_set, pg_temp.id(p_key));
+  PERFORM pg_temp.as_admin();
+  v_after := pg_temp.rot(p_key);
+  IF (v_after - 'updated_at') = (v_before - 'updated_at') THEN
+    IF (v_after->>'updated_at')::timestamptz <> now() THEN
+      RAISE EXCEPTION 'the server kept its copy of % but didn''t date it now', p_key;
+    END IF;
+    RETURN true;
+  END IF;
+  RETURN false;
+END $$;
+
+-- Locks a range as a user: the rows it returned
+CREATE FUNCTION pg_temp.lock(p_by TEXT, p_start INT, p_end INT) RETURNS SETOF public.agreed_locks LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.as_user(p_by);
+  RETURN QUERY SELECT * FROM public.lock_agreed_range(pg_temp.d(p_start), pg_temp.d(p_end));
+  PERFORM pg_temp.as_admin();
+END $$;
+
+-- The group of a person's lock that starts on a day
+CREATE FUNCTION pg_temp.grp(p_user TEXT, p_start INT) RETURNS UUID LANGUAGE sql AS $$
+  SELECT group_id FROM public.agreed_locks WHERE user_id = pg_temp.id(p_user) AND start_date = CURRENT_DATE + p_start
+$$;
+
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X13OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X13OK' THEN
+      INSERT INTO x13_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+  PERFORM pg_temp.as_admin();
+  PERFORM set_config('session_replication_role', 'origin', true);
+END $$;
+
+-- a and b are partners. a is crew managed by m. c is someone else, and s has no partner.
+-- a's rows: a_span runs into the lock from both sides, a_in is inside it, a_out is after it,
+-- a_proj is a projection inside it. b_in is b's, inside it. Then a locks days 10..20 for
+-- both of them.
+DO $$
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x13-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['a', 'b', 'c', 'm', 's']) n;
+  INSERT INTO profiles (id) SELECT pg_temp.id(n) FROM unnest(ARRAY['a', 'b', 'c', 'm', 's']) n ON CONFLICT (id) DO NOTHING;
+  INSERT INTO partnerships (inviter_id, invitee_id, status) VALUES (pg_temp.id('a'), pg_temp.id('b'), 'accepted');
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org'), 'X13 Org', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('a'), 'crew', now() - interval '60 days');
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v'), pg_temp.id('org'), 'X13 Vessel');
+  INSERT INTO crew_positions (id, vessel_id, title) VALUES (pg_temp.id('p1'), pg_temp.id('v'), 'X13 p1');
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date) VALUES
+    (pg_temp.id('role_a'), pg_temp.id('p1'), pg_temp.id('a'), CURRENT_DATE - 50);
+
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.as_admin();
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected) VALUES
+    (pg_temp.id('a_span'), pg_temp.id('a'), CURRENT_DATE + 5, CURRENT_DATE + 30, 'onboard', 'crew_a', false),
+    (pg_temp.id('a_in'), pg_temp.id('a'), CURRENT_DATE + 12, CURRENT_DATE + 14, 'off', 'crew_a', false),
+    (pg_temp.id('a_out'), pg_temp.id('a'), CURRENT_DATE + 40, CURRENT_DATE + 42, 'off', 'crew_a', false),
+    (pg_temp.id('a_proj'), pg_temp.id('a'), CURRENT_DATE + 12, CURRENT_DATE + 13, 'off', 'crew_a', true),
+    (pg_temp.id('b_in'), pg_temp.id('b'), CURRENT_DATE + 10, CURRENT_DATE + 20, 'onboard', 'crew_b', false);
+  PERFORM pg_temp.lock('a', 10, 20);
+END $$;
+
+-- ── a: the table and its functions ──────────────────────────────────────────
+SELECT pg_temp.expect('X-13a: a lock is one row each for a and b, readable only by them', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.ok('the lock isn''t a row each for a and b, locked by a, sharing a group',
+    (SELECT count(*) = 2 AND count(DISTINCT group_id) = 1 AND bool_and(locked_by = pg_temp.id('a'))
+            AND bool_and(start_date = pg_temp.d(10) AND end_date = pg_temp.d(20))
+            AND bool_and(unlocked_at IS NULL AND unlocked_by IS NULL)
+            AND array_agg(user_id ORDER BY user_id) = (SELECT array_agg(u ORDER BY u) FROM unnest(ARRAY[pg_temp.id('a'), pg_temp.id('b')]) u)
+       FROM agreed_locks));
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.ok('a doesn''t read both rows', pg_temp.n('SELECT 1 FROM agreed_locks') = 2);
+  PERFORM pg_temp.as_user('b');
+  PERFORM pg_temp.ok('b doesn''t read both rows', pg_temp.n('SELECT 1 FROM agreed_locks') = 2);
+  PERFORM pg_temp.ok('b''s ranges for a aren''t the lock', pg_temp.n(format('SELECT 1 FROM agreed_lock_ranges(%L)', pg_temp.id('a'))) = 1);
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('someone else reads the lock', pg_temp.n('SELECT 1 FROM agreed_locks') = 0);
+  PERFORM pg_temp.ok('someone else gets a''s ranges', pg_temp.n(format('SELECT 1 FROM agreed_lock_ranges(%L)', pg_temp.id('a'))) = 0);
+  PERFORM pg_temp.as_user('m');
+  PERFORM pg_temp.ok('a''s manager reads the lock', pg_temp.n('SELECT 1 FROM agreed_locks') = 0);
+  PERFORM pg_temp.as_anon();
+  v := pg_temp.try('SELECT count(*) FROM agreed_locks');
+  PERFORM pg_temp.ok('anon reading the locks got ' || v, v LIKE '42501%');
+  PERFORM pg_temp.as_user('a');
+  v := pg_temp.try(format('INSERT INTO agreed_locks (group_id, user_id, start_date, end_date) VALUES (gen_random_uuid(), %L, CURRENT_DATE, CURRENT_DATE)', pg_temp.id('a')));
+  PERFORM pg_temp.ok('a direct insert got ' || v, v LIKE '42501%');
+  v := pg_temp.try('UPDATE agreed_locks SET unlocked_at = now(), unlocked_by = user_id');
+  PERFORM pg_temp.ok('a direct update got ' || v, v LIKE '42501%');
+  v := pg_temp.try('DELETE FROM agreed_locks');
+  PERFORM pg_temp.ok('a direct delete got ' || v, v LIKE '42501%');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the functions aren''t for the right roles',
+    has_function_privilege('authenticated', 'public.lock_agreed_range(date, date)', 'EXECUTE')
+    AND has_function_privilege('authenticated', 'public.unlock_agreed_range(uuid)', 'EXECUTE')
+    AND has_function_privilege('authenticated', 'public.agreed_lock_ranges(uuid)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.lock_agreed_range(date, date)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.unlock_agreed_range(uuid)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.agreed_lock_ranges(uuid)', 'EXECUTE')
+    AND NOT has_table_privilege('anon', 'public.agreed_locks', 'SELECT')
+    AND NOT has_table_privilege('authenticated', 'public.agreed_locks', 'INSERT')
+    AND NOT has_table_privilege('authenticated', 'public.agreed_locks', 'UPDATE')
+    AND NOT has_table_privilege('authenticated', 'public.agreed_locks', 'DELETE'));
+  PERFORM pg_temp.ok('agreed_locks isn''t in the realtime publication, with RLS on',
+    EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime'
+             AND schemaname = 'public' AND tablename = 'agreed_locks')
+    AND (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.agreed_locks'::regclass));
+  v := pg_temp.try(format('INSERT INTO agreed_locks (group_id, user_id, start_date, end_date, unlocked_by) VALUES (gen_random_uuid(), %L, CURRENT_DATE, CURRENT_DATE, %L)', pg_temp.id('c'), pg_temp.id('c')));
+  PERFORM pg_temp.ok('an unlock with no time got ' || v, v LIKE '23514%');
+  v := pg_temp.try(format('INSERT INTO agreed_locks (group_id, user_id, start_date, end_date) VALUES (gen_random_uuid(), %L, CURRENT_DATE, CURRENT_DATE - 1)', pg_temp.id('c')));
+  PERFORM pg_temp.ok('a range ending before it starts got ' || v, v LIKE '23514%');
+END $b$);
+
+SELECT pg_temp.expect('X-13a: locking refuses overlaps, bad ranges and anon', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('a');
+  v := pg_temp.try('SELECT public.lock_agreed_range(CURRENT_DATE + 18, CURRENT_DATE + 25)');
+  PERFORM pg_temp.ok('an overlapping lock got ' || v, v LIKE 'RT409%Already locked%');
+  PERFORM pg_temp.as_user('b');
+  v := pg_temp.try('SELECT public.lock_agreed_range(CURRENT_DATE + 1, CURRENT_DATE + 10)');
+  PERFORM pg_temp.ok('the partner''s overlapping lock got ' || v, v LIKE 'RT409%');
+  v := pg_temp.try('SELECT public.lock_agreed_range(CURRENT_DATE + 100, CURRENT_DATE + 466)');
+  PERFORM pg_temp.ok('a range over a year got ' || v, v LIKE '22023%');
+  v := pg_temp.try('SELECT public.lock_agreed_range(CURRENT_DATE + 100, CURRENT_DATE + 99)');
+  PERFORM pg_temp.ok('a range ending before it starts got ' || v, v LIKE '22023%');
+  v := pg_temp.try('SELECT public.lock_agreed_range(NULL, CURRENT_DATE + 99)');
+  PERFORM pg_temp.ok('no start got ' || v, v LIKE '22023%');
+  v := pg_temp.try('SELECT public.lock_agreed_range(CURRENT_DATE + 100, CURRENT_DATE + 465)');
+  PERFORM pg_temp.ok('a range of 366 days got ' || v, v = 'ok');
+  v := pg_temp.try('SELECT public.lock_agreed_range(CURRENT_DATE - 400, CURRENT_DATE - 390)');
+  PERFORM pg_temp.ok('a past range got ' || v, v = 'ok');
+  PERFORM pg_temp.as_anon();
+  v := pg_temp.try('SELECT public.lock_agreed_range(CURRENT_DATE + 600, CURRENT_DATE + 601)');
+  PERFORM pg_temp.ok('anon locking got ' || v, v LIKE '42501%');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the refused locks left rows', (SELECT count(*) FROM agreed_locks) = 6);
+END $b$);
+
+-- ── b: new rows ─────────────────────────────────────────────────────────────
+SELECT pg_temp.expect('X-13b: a new confirmed row on locked days isn''t saved', $b$
+BEGIN
+  PERFORM pg_temp.ok('a row inside the lock was saved', NOT pg_temp.add('a', 'n_in', 'a', 15, 16));
+  PERFORM pg_temp.ok('a row over the lock''s first day was saved', NOT pg_temp.add('a', 'n_edge', 'a', 8, 10));
+  PERFORM pg_temp.ok('a row over the lock''s last day was saved', NOT pg_temp.add('a', 'n_edge2', 'a', 20, 22));
+  PERFORM pg_temp.ok('a row the partner adds inside a''s lock was saved', NOT pg_temp.add('b', 'n_partner', 'a', 11, 11));
+  PERFORM pg_temp.ok('a row a adds inside b''s lock was saved', NOT pg_temp.add('a', 'n_for_b', 'b', 11, 11));
+  PERFORM pg_temp.ok('a day just before the lock wasn''t saved', pg_temp.add('a', 'n_before', 'a', 9, 9));
+  PERFORM pg_temp.ok('a day just after the lock wasn''t saved', pg_temp.add('a', 'n_after', 'a', 21, 21));
+  PERFORM pg_temp.ok('a projection inside the lock wasn''t saved', pg_temp.add('a', 'n_proj', 'a', 15, 16, true));
+  PERFORM pg_temp.ok('someone with no lock couldn''t add a row', pg_temp.add('s', 'n_s', 's', 15, 16));
+END $b$);
+
+SELECT pg_temp.expect('X-13b: an upload of a row already on the server follows the update rules', $b$
+DECLARE v_before JSONB := pg_temp.rot('a_in');
+BEGIN
+  PERFORM pg_temp.as_user('a');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected)
+  VALUES (pg_temp.id('a_in'), pg_temp.id('a'), pg_temp.d(12), pg_temp.d(14), 'onboard', 'crew_a', false)
+  ON CONFLICT (id) DO UPDATE SET rotation_type = EXCLUDED.rotation_type;
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected)
+  VALUES (pg_temp.id('a_out'), pg_temp.id('a'), pg_temp.d(40), pg_temp.d(42), 'onboard', 'crew_a', false)
+  ON CONFLICT (id) DO UPDATE SET rotation_type = EXCLUDED.rotation_type;
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the upload changed a locked row', (pg_temp.rot('a_in') - 'updated_at') = (v_before - 'updated_at'));
+  PERFORM pg_temp.ok('the upload didn''t change a row outside the lock', pg_temp.rot('a_out')->>'rotation_type' = 'onboard');
+END $b$);
+
+-- ── c: changes ──────────────────────────────────────────────────────────────
+SELECT pg_temp.expect('X-13c: locked days of a row stay as they are; days outside can change', $b$
+BEGIN
+  PERFORM pg_temp.ok('trimming a row''s days after the lock was refused', NOT pg_temp.kept('a', 'a_span', 'end_date = CURRENT_DATE + 25'));
+  PERFORM pg_temp.ok('trimming a row''s days before the lock was refused', NOT pg_temp.kept('a', 'a_span', 'start_date = CURRENT_DATE + 8'));
+  PERFORM pg_temp.ok('trimming into the lock was saved', pg_temp.kept('a', 'a_span', 'start_date = CURRENT_DATE + 12'));
+  PERFORM pg_temp.ok('a new type for a row on locked days was saved', pg_temp.kept('a', 'a_span', 'rotation_type = ''off'''));
+  PERFORM pg_temp.ok('new notes for a row on locked days were saved', pg_temp.kept('a', 'a_span', 'notes = ''x'''));
+  PERFORM pg_temp.ok('a new type inside the lock was saved', pg_temp.kept('a', 'a_in', 'rotation_type = ''onboard'''));
+  PERFORM pg_temp.ok('the partner''s change inside the lock was saved', pg_temp.kept('b', 'a_in', 'rotation_type = ''onboard'''));
+  PERFORM pg_temp.ok('a row moved into the lock was saved', pg_temp.kept('a', 'a_out', 'start_date = CURRENT_DATE + 18, end_date = CURRENT_DATE + 19'));
+  PERFORM pg_temp.ok('a row grown into the lock was saved', pg_temp.kept('a', 'a_out', 'start_date = CURRENT_DATE + 20'));
+  PERFORM pg_temp.ok('a locked row made a projection was saved', pg_temp.kept('a', 'a_in', 'is_projected = true'));
+  PERFORM pg_temp.ok('a projection inside the lock made confirmed was saved', pg_temp.kept('a', 'a_proj', 'is_projected = false'));
+  PERFORM pg_temp.ok('a projection inside the lock couldn''t change', NOT pg_temp.kept('a', 'a_proj', 'rotation_type = ''onboard'''));
+  PERFORM pg_temp.ok('a projection inside the lock couldn''t be confirmed outside it',
+    NOT pg_temp.kept('a', 'a_proj', 'is_projected = false, start_date = CURRENT_DATE + 21, end_date = CURRENT_DATE + 22'));
+  PERFORM pg_temp.ok('a row outside the lock couldn''t change', NOT pg_temp.kept('a', 'a_out', 'rotation_type = ''onboard'''));
+  PERFORM pg_temp.ok('b''s row inside b''s lock changed', pg_temp.kept('b', 'b_in', 'end_date = CURRENT_DATE + 15'));
+  PERFORM pg_temp.ok('a refused change was written to the audit log',
+    NOT EXISTS (SELECT 1 FROM rotation_audit WHERE rotation_id = pg_temp.id('a_in') AND action = 'UPDATE'));
+END $b$);
+
+SELECT pg_temp.expect('X-13c: a row over two locks can''t be split between them', $b$
+DECLARE v_before JSONB;
+BEGIN
+  PERFORM pg_temp.as_user('a');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member)
+  VALUES (pg_temp.id('a_long'), pg_temp.id('a'), pg_temp.d(100), pg_temp.d(130), 'onboard', 'crew_a');
+  PERFORM pg_temp.lock('a', 105, 107);
+  PERFORM pg_temp.lock('a', 120, 122);
+  v_before := pg_temp.rot('a_long');
+  PERFORM pg_temp.ok('splitting around day 115 kept the first piece', pg_temp.kept('a', 'a_long', 'end_date = CURRENT_DATE + 114'));
+  PERFORM pg_temp.ok('the second piece was saved', NOT pg_temp.add('a', 'a_long2', 'a', 116, 130));
+  PERFORM pg_temp.ok('trimming between the locks was refused', NOT pg_temp.kept('a', 'a_long', 'start_date = CURRENT_DATE + 101'));
+END $b$);
+
+-- ── d: deletes ──────────────────────────────────────────────────────────────
+SELECT pg_temp.expect('X-13d: confirmed rows on locked days can''t be deleted', $b$
+BEGIN
+  PERFORM pg_temp.as_user('a');
+  DELETE FROM rotations WHERE id IN (pg_temp.id('a_in'), pg_temp.id('a_span'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a locked row was deleted', pg_temp.rot('a_in') IS NOT NULL AND pg_temp.rot('a_span') IS NOT NULL);
+  PERFORM pg_temp.as_user('a');
+  DELETE FROM rotations WHERE id IN (pg_temp.id('a_out'), pg_temp.id('a_proj'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a row outside the lock or a projection wasn''t deleted', pg_temp.rot('a_out') IS NULL AND pg_temp.rot('a_proj') IS NULL);
+  -- Clear Future: every row from today
+  PERFORM pg_temp.as_user('b');
+  DELETE FROM rotations WHERE user_id = pg_temp.id('b') AND start_date >= CURRENT_DATE;
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('Clear Future deleted b''s locked row', pg_temp.rot('b_in') IS NOT NULL);
+  PERFORM pg_temp.ok('a refused delete was written to the audit log',
+    NOT EXISTS (SELECT 1 FROM rotation_audit WHERE rotation_id IN (pg_temp.id('a_in'), pg_temp.id('b_in')) AND action = 'DELETE'));
+END $b$);
+
+SELECT pg_temp.expect('X-13d: deleting an account still removes its locked rows and locks', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.ok('s''s row wasn''t saved', pg_temp.add('s', 's_row', 's', 10, 12));
+  PERFORM pg_temp.lock('s', 1, 20);
+  PERFORM pg_temp.ok('s''s lock isn''t one row', (SELECT count(*) FROM agreed_locks WHERE locked_by = pg_temp.id('s')) = 1);
+  v := pg_temp.try(format('DELETE FROM auth.users WHERE id = %L', pg_temp.id('s')));
+  PERFORM pg_temp.ok('deleting s''s account got ' || v, v = 'ok');
+  PERFORM pg_temp.ok('s''s row or lock is still there',
+    pg_temp.rot('s_row') IS NULL AND NOT EXISTS (SELECT 1 FROM agreed_locks WHERE user_id = pg_temp.id('s')));
+END $b$);
+
+-- ── e: Reset All ────────────────────────────────────────────────────────────
+SELECT pg_temp.expect('X-13e: Reset All keeps confirmed rows on locked days, dated at the clear', $b$
+DECLARE v_at TIMESTAMPTZ; v_audit BIGINT;
+BEGIN
+  PERFORM set_config('session_replication_role', 'replica', true);
+  UPDATE rotations SET updated_at = now() - interval '1 day' WHERE user_id = pg_temp.id('a');
+  PERFORM set_config('session_replication_role', 'origin', true);
+  SELECT count(*) INTO v_audit FROM rotation_audit WHERE rotation_id IN (pg_temp.id('a_in'), pg_temp.id('a_span'));
+  PERFORM pg_temp.as_user('a');
+  v_at := public.clear_my_rotations(false);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('Reset All didn''t keep exactly the locked rows and the projection',
+    (SELECT array_agg(id ORDER BY id) FROM rotations WHERE user_id = pg_temp.id('a'))
+      = (SELECT array_agg(u ORDER BY u) FROM unnest(ARRAY[pg_temp.id('a_in'), pg_temp.id('a_span'), pg_temp.id('a_proj')]) u));
+  PERFORM pg_temp.ok('a kept row isn''t dated at or after the clear',
+    (SELECT bool_and(updated_at >= v_at) FROM rotations WHERE id IN (pg_temp.id('a_in'), pg_temp.id('a_span'))));
+  PERFORM pg_temp.ok('dating the kept rows was written to the audit log',
+    (SELECT count(*) FROM rotation_audit WHERE rotation_id IN (pg_temp.id('a_in'), pg_temp.id('a_span'))) = v_audit);
+  PERFORM pg_temp.as_user('a');
+  PERFORM public.clear_my_rotations(true);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('clearing projections kept the one on locked days', pg_temp.rot('a_proj') IS NULL);
+  PERFORM pg_temp.as_user('b');
+  PERFORM public.unlock_agreed_range(pg_temp.grp('a', 10));
+  PERFORM public.clear_my_rotations(false);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('after unlocking, Reset All kept b''s row', pg_temp.rot('b_in') IS NULL);
+END $b$);
+
+SELECT pg_temp.expect('X-13e: Reset All never dates a kept row back before a later clear', $b$
+DECLARE v_at TIMESTAMPTZ;
+BEGIN
+  -- Another device's Reset All started later and saved its time first
+  PERFORM set_config('session_replication_role', 'replica', true);
+  UPDATE profiles SET rotations_cleared_at = now() + interval '30 minutes' WHERE id = pg_temp.id('a');
+  UPDATE rotations SET updated_at = now() + interval '1 hour' WHERE id = pg_temp.id('a_in');
+  UPDATE rotations SET updated_at = now() - interval '1 day' WHERE id = pg_temp.id('a_span');
+  PERFORM set_config('session_replication_role', 'origin', true);
+  PERFORM pg_temp.as_user('a');
+  v_at := public.clear_my_rotations(false);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the clear time moved back', v_at = now() + interval '30 minutes');
+  PERFORM pg_temp.ok('a kept row dated after the clear was moved back',
+    (pg_temp.rot('a_in')->>'updated_at')::timestamptz = now() + interval '1 hour');
+  PERFORM pg_temp.ok('a kept row dated before it wasn''t dated now',
+    (pg_temp.rot('a_span')->>'updated_at')::timestamptz = now());
+END $b$);
+
+-- ── f: unlocking ────────────────────────────────────────────────────────────
+SELECT pg_temp.expect('X-13f: either partner unlocks the whole lock, and both see who', $b$
+DECLARE v_group UUID := pg_temp.grp('a', 10); v INT;
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('someone else unlocked it', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', v_group)) = 0);
+  PERFORM pg_temp.as_user('m');
+  PERFORM pg_temp.ok('a''s manager unlocked it', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', v_group)) = 0);
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.ok('a made-up lock unlocked something', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', gen_random_uuid())) = 0);
+  PERFORM pg_temp.as_anon();
+  PERFORM pg_temp.ok('anon could unlock', pg_temp.try(format('SELECT unlock_agreed_range(%L)', v_group)) LIKE '42501%');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a refused unlock changed the lock', NOT EXISTS (SELECT 1 FROM agreed_locks WHERE unlocked_at IS NOT NULL));
+
+  PERFORM pg_temp.as_user('b');
+  PERFORM pg_temp.ok('b''s unlock didn''t return both rows', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', v_group)) = 2);
+  PERFORM pg_temp.ok('unlocking again returned rows', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', v_group)) = 0);
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.ok('a doesn''t see that b unlocked it',
+    pg_temp.n(format('SELECT 1 FROM agreed_locks WHERE unlocked_by = %L AND unlocked_at = now() AND updated_at = now()', pg_temp.id('b'))) = 2);
+  PERFORM pg_temp.ok('a still has ranges', pg_temp.n(format('SELECT 1 FROM agreed_lock_ranges(%L)', pg_temp.id('a'))) = 0);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('after unlocking, a row couldn''t be added', pg_temp.add('a', 'n_in', 'a', 15, 16));
+  PERFORM pg_temp.ok('after unlocking, a row couldn''t change', NOT pg_temp.kept('a', 'a_in', 'rotation_type = ''onboard'''));
+  PERFORM pg_temp.as_user('a');
+  DELETE FROM rotations WHERE id = pg_temp.id('a_span');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('after unlocking, a row couldn''t be deleted', pg_temp.rot('a_span') IS NULL);
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.ok('the same days couldn''t be locked again', pg_temp.n('SELECT * FROM lock_agreed_range(CURRENT_DATE + 10, CURRENT_DATE + 20)') = 2);
+END $b$);
+
+-- ── g: not a manager lock ───────────────────────────────────────────────────
+SELECT pg_temp.expect('X-13g: managers aren''t stopped by an agreed lock, and don''t see it as theirs', $b$
+DECLARE v_save JSONB; v_new UUID; v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.ok('a isn''t managed crew', public.is_managed_crew(pg_temp.id('a')));
+  PERFORM pg_temp.as_user('m');
+  v_new := public.manager_upsert_rotation(pg_temp.id('a'), pg_temp.d(16), pg_temp.d(17), 'onboard', 'crew_a');
+  PERFORM public.manager_upsert_rotation(pg_temp.id('a'), pg_temp.d(12), pg_temp.d(13), 'onboard', 'crew_a', pg_temp.id('a_in'));
+  PERFORM public.manager_set_rotation_lock(pg_temp.id('a_out'), true);
+  PERFORM public.manager_set_rotation_lock(pg_temp.id('a_out'), false);
+  v_save := public.manager_apply_rotation_batch(jsonb_build_array(jsonb_build_object('user_id', pg_temp.id('a'),
+    'start_date', pg_temp.d(18), 'end_date', pg_temp.d(19), 'rotation_type', 'off', 'crew_member', 'crew_a')),
+    ARRAY[pg_temp.id('a_span')]);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a manager''s save, edit or batch on locked days didn''t work',
+    pg_temp.rot('a_span') IS NULL AND pg_temp.rot('a_in')->>'end_date' = pg_temp.d(13)::text
+    AND EXISTS (SELECT 1 FROM rotations WHERE id = v_new)
+    AND EXISTS (SELECT 1 FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = pg_temp.d(18)));
+  PERFORM pg_temp.as_user('m');
+  PERFORM public.manager_undo_rotation_batch((v_save->>'batch_id')::uuid);
+  PERFORM public.manager_delete_rotation(v_new);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a manager''s Undo or delete on locked days didn''t work',
+    pg_temp.rot('a_span') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM rotations WHERE id = v_new)
+    AND NOT EXISTS (SELECT 1 FROM rotations WHERE user_id = pg_temp.id('a') AND start_date = pg_temp.d(18)));
+  PERFORM pg_temp.ok('an agreed lock set the manager''s lock or marked a row as the manager''s',
+    (SELECT bool_and(NOT locked AND created_via = 'crew') FROM rotations
+      WHERE id IN (pg_temp.id('a_in'), pg_temp.id('a_span'), pg_temp.id('b_in'))));
+  PERFORM pg_temp.as_user('m');
+  PERFORM pg_temp.ok('the vessel schedule shows a manager''s lock on agreed days',
+    (SELECT count(*) = 2 AND NOT bool_or(locked) FROM public.get_vessel_rotations(pg_temp.id('v'), CURRENT_DATE, CURRENT_DATE + 30)
+      WHERE rotation_id IN (pg_temp.id('a_in'), pg_temp.id('a_span'))));
+END $b$);
+
+SELECT pg_temp.expect('X-13g: while manager access is off, an agreed row is cut at the day before the pause', $b$
+DECLARE v_end DATE;
+BEGIN
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.as_admin();
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member)
+  VALUES (pg_temp.id('a_hist'), pg_temp.id('a'), pg_temp.d(-10), pg_temp.d(12), 'onboard', 'crew_a');
+  UPDATE rotation_audit SET created_at = now() - interval '20 days' WHERE rotation_id = pg_temp.id('a_hist');
+  PERFORM pg_temp.as_user('a');
+  PERFORM public.set_manager_access(pg_temp.id('org'), false);
+  PERFORM public.clear_my_rotations(false);
+  PERFORM pg_temp.as_user('m');
+  SELECT end_date INTO v_end FROM public.get_vessel_rotations(pg_temp.id('v'), CURRENT_DATE - 30, CURRENT_DATE + 30)
+   WHERE rotation_id = pg_temp.id('a_hist');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('Reset All deleted the agreed row', pg_temp.rot('a_hist') IS NOT NULL);
+  PERFORM pg_temp.ok('the paused manager doesn''t see the agreed row cut at the day before: ' || COALESCE(v_end::text, 'hidden'),
+    v_end = (now() AT TIME ZONE 'UTC')::date - 1);
+END $b$);
+
+-- ── h: unlinking, and people with no partner ────────────────────────────────
+SELECT pg_temp.expect('X-13h: someone with no partner locks and unlocks their own days', $b$
+DECLARE v_group UUID;
+BEGIN
+  PERFORM pg_temp.ok('s''s row wasn''t saved', pg_temp.add('s', 's_row', 's', 30, 32));
+  PERFORM pg_temp.ok('s''s lock isn''t one row', (SELECT count(*) FROM pg_temp.lock('s', 30, 40)) = 1);
+  v_group := pg_temp.grp('s', 30);
+  PERFORM pg_temp.ok('s''s lock isn''t locked by s',
+    (SELECT locked_by FROM agreed_locks WHERE group_id = v_group) = pg_temp.id('s'));
+  PERFORM pg_temp.ok('s could add a row on their locked days', NOT pg_temp.add('s', 's_in', 's', 35, 35));
+  PERFORM pg_temp.ok('s could change their locked row', pg_temp.kept('s', 's_row', 'rotation_type = ''onboard'''));
+  PERFORM pg_temp.ok('a''s lock stops s', pg_temp.add('s', 's_other', 's', 15, 15));
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.ok('a could see s''s lock', pg_temp.n('SELECT 1 FROM agreed_locks') = 2);
+  PERFORM pg_temp.as_user('s');
+  PERFORM pg_temp.ok('s couldn''t unlock', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', v_group)) = 1);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('s still can''t add a row', pg_temp.add('s', 's_in', 's', 35, 35));
+END $b$);
+
+SELECT pg_temp.expect('X-13h: after unlinking, each keeps their half; a new partner sees and can unlock it', $b$
+DECLARE v_group UUID := pg_temp.grp('a', 10); v_group2 UUID; v TEXT;
+BEGIN
+  -- b also locks days 50..55 for both, then a unlinks
+  PERFORM pg_temp.lock('b', 50, 55);
+  v_group2 := pg_temp.grp('a', 50);
+  PERFORM pg_temp.as_user('a');
+  PERFORM public.dissolve_partnership();
+  PERFORM pg_temp.ok('a still reads b''s rows', pg_temp.n('SELECT 1 FROM agreed_locks') = 2);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('unlinking changed a lock', NOT EXISTS (SELECT 1 FROM agreed_locks WHERE unlocked_at IS NOT NULL));
+  PERFORM pg_temp.ok('after unlinking, a''s half stopped working', NOT pg_temp.add('a', 'n_in', 'a', 15, 15));
+  PERFORM pg_temp.ok('after unlinking, b''s half stopped working', pg_temp.kept('b', 'b_in', 'rotation_type = ''off'''));
+  PERFORM pg_temp.as_user('a');
+  PERFORM pg_temp.ok('a''s unlock didn''t unlock only a''s half', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', v_group)) = 1);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('b''s half was unlocked by a',
+    (SELECT unlocked_at IS NULL FROM agreed_locks WHERE group_id = v_group AND user_id = pg_temp.id('b')));
+  PERFORM pg_temp.ok('after a unlocked, a still can''t add a row', pg_temp.add('a', 'n_in', 'a', 15, 15));
+
+  -- a links with c: c sees a's half of b's lock, and can unlock it
+  INSERT INTO partnerships (inviter_id, invitee_id, status) VALUES (pg_temp.id('c'), pg_temp.id('a'), 'accepted');
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('c doesn''t see a''s rows, with b as the locker',
+    pg_temp.n(format('SELECT 1 FROM agreed_locks WHERE user_id = %L', pg_temp.id('a'))) = 2
+    AND pg_temp.n(format('SELECT 1 FROM agreed_locks WHERE locked_by = %L AND group_id = %L', pg_temp.id('b'), v_group2)) = 1
+    AND pg_temp.n(format('SELECT 1 FROM agreed_locks WHERE user_id = %L', pg_temp.id('b'))) = 0);
+  v := pg_temp.try('SELECT public.lock_agreed_range(CURRENT_DATE + 52, CURRENT_DATE + 60)');
+  PERFORM pg_temp.ok('c''s lock over a''s locked days got ' || v, v LIKE 'RT409%');
+  PERFORM pg_temp.ok('c couldn''t unlock a''s half', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', v_group2)) = 1);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('c''s unlock changed b''s half or wasn''t marked as c''s',
+    (SELECT unlocked_at IS NULL FROM agreed_locks WHERE group_id = v_group2 AND user_id = pg_temp.id('b'))
+    AND (SELECT unlocked_by = pg_temp.id('c') FROM agreed_locks WHERE group_id = v_group2 AND user_id = pg_temp.id('a')));
+  PERFORM pg_temp.ok('a new lock with c isn''t for a and c',
+    (SELECT array_agg(user_id ORDER BY user_id) FROM pg_temp.lock('c', 52, 60))
+      = (SELECT array_agg(u ORDER BY u) FROM unnest(ARRAY[pg_temp.id('a'), pg_temp.id('c')]) u));
+END $b$);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x13_failed) THEN
+    RAISE EXCEPTION 'X-13 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x13_failed);
+  END IF;
+END $$;
+ROLLBACK;
+SELECT 'X13_OK';
+SQL
+
+# ---------------------------------------------------------------------------
 # SEC-01 Assertion: No SECURITY DEFINER function may be anon-executable
 #
 # Guards against the regression class where CREATE OR REPLACE FUNCTION in a
@@ -3701,4 +4241,4 @@ if [[ ${#FAILED[@]} -gt 0 ]]; then
 fi
 
 echo ""
-echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01 to X-12, R9-6 and SEC-01 checks passed."
+echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01 to X-13, R9-6 and SEC-01 checks passed."
