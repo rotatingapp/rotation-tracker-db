@@ -4097,6 +4097,28 @@ BEGIN
   PERFORM pg_temp.ok('after unlocking, Reset All kept b''s row', pg_temp.rot('b_in') IS NULL);
 END $b$);
 
+-- a_mgr is a day m scheduled, kept because a is managed crew, on days of an unlocked lock
+SELECT pg_temp.expect('X-13e: Reset All dates only the confirmed rows it kept for an active lock', $b$
+BEGIN
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via)
+  VALUES (pg_temp.id('a_mgr'), pg_temp.id('a'), pg_temp.d(61), pg_temp.d(62), 'onboard', 'crew_a', 'manager');
+  PERFORM pg_temp.lock('a', 60, 65);
+  PERFORM pg_temp.as_user('a');
+  PERFORM public.unlock_agreed_range(pg_temp.grp('a', 60));
+  PERFORM pg_temp.as_admin();
+  PERFORM set_config('session_replication_role', 'replica', true);
+  UPDATE rotations SET updated_at = now() - interval '1 day' WHERE user_id = pg_temp.id('a');
+  PERFORM set_config('session_replication_role', 'origin', true);
+  PERFORM pg_temp.as_user('a');
+  PERFORM public.clear_my_rotations(false);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a locked row wasn''t dated now', (pg_temp.rot('a_in')->>'updated_at')::timestamptz = now());
+  PERFORM pg_temp.ok('a projection on locked days was dated',
+    (pg_temp.rot('a_proj')->>'updated_at')::timestamptz = now() - interval '1 day');
+  PERFORM pg_temp.ok('a row kept for the manager on unlocked days was dated or deleted',
+    (pg_temp.rot('a_mgr')->>'updated_at')::timestamptz = now() - interval '1 day');
+END $b$);
+
 SELECT pg_temp.expect('X-13e: Reset All never dates a kept row back before a later clear', $b$
 DECLARE v_at TIMESTAMPTZ;
 BEGIN
