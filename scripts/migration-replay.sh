@@ -3975,6 +3975,8 @@ BEGIN
     NOT EXISTS (SELECT 1 FROM rotation_audit WHERE rotation_id IN (pg_temp.id('a_in'), pg_temp.id('b_in')) AND action = 'DELETE'));
 END $b$);
 
+-- Signed in as s while deleting: the audit log needs an actor for the rows it deletes, as for
+-- any account with rotations. This checks that the delete trigger doesn't stop the cascade.
 SELECT pg_temp.expect('X-13d: deleting an account still removes its locked rows and locks', $b$
 DECLARE v TEXT;
 BEGIN
