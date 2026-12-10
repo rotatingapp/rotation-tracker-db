@@ -2,7 +2,7 @@
 # migration-replay.sh
 #
 # Applies all migrations to a local Supabase instance and runs fixture
-# assertions P-02, P-04, X-01 to X-10 and R9-6, plus the SEC-01 grant check.
+# assertions P-02, P-04, X-01 to X-12 and R9-6, plus the SEC-01 grant check.
 # Once the migrations apply, every check runs even if one fails. Any failure
 # still makes the script exit with an error. Just before 031, it adds the rows
 # X-05 uses to check 031's one-off clean-ups. Just before 033, it checks that 033
@@ -3077,6 +3077,582 @@ SELECT 'X10_OK';
 SQL
 
 # ---------------------------------------------------------------------------
+# X-11 Fixture: the crew member's manager access switch (034)
+#
+# org_memberships.manager_access_paused_at, changed only through set_manager_access. While
+# it's off, managers of that organisation read nothing of the person directly and can
+# change nothing. The vessel schedule shows the past up to the day before the pause (UTC),
+# as written before that day, plus the days the managers scheduled or locked. Those days
+# stay the manager's on the crew side, and still count for the pair check.
+# ---------------------------------------------------------------------------
+echo "==> Running X-11 fixture (the manager access switch)..."
+
+run_fixture "X-11" X11_OK "while manager access is off, managers see only the past and their own days" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x11_failed (ord SERIAL, label TEXT, detail TEXT);
+
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x11-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+-- Runs a statement as the current user: 'ok', or the SQLSTATE and message it raised
+CREATE FUNCTION pg_temp.try(p_sql TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE p_sql;
+  RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE || ' ' || SQLERRM;
+END $$;
+
+-- c's switch in org, as c: the time it returned
+CREATE FUNCTION pg_temp.switch(p_on BOOLEAN) RETURNS TIMESTAMPTZ LANGUAGE plpgsql AS $$
+DECLARE v TIMESTAMPTZ;
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  v := public.set_manager_access(pg_temp.id('org'), p_on);
+  PERFORM pg_temp.as_admin();
+  RETURN v;
+END $$;
+
+-- The day before the pause, as the database works it out
+CREATE FUNCTION pg_temp.cut() RETURNS DATE LANGUAGE sql AS $$
+  SELECT (manager_access_paused_at AT TIME ZONE 'UTC')::date - 1 FROM public.org_memberships
+   WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('c')
+$$;
+
+-- c's rows in the vessel schedule, as m sees them: rotation key -> its end date
+CREATE FUNCTION pg_temp.schedule() RETURNS JSONB LANGUAGE plpgsql AS $$
+DECLARE v JSONB;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  SELECT COALESCE(jsonb_object_agg(k.k, g.end_date), '{}') INTO v
+    FROM public.get_vessel_rotations(pg_temp.id('v'), CURRENT_DATE - 100, CURRENT_DATE + 100) g
+    LEFT JOIN unnest(ARRAY['r_past', 'r_old', 'r_held', 'r_lockd', 'r_onb', 'r_proj', 'r_today', 'r_new_held', 'r_while']) k(k)
+      ON pg_temp.id(k.k) = g.rotation_id
+   WHERE g.user_id = pg_temp.id('c');
+  PERFORM pg_temp.as_admin();
+  RETURN v;
+END $$;
+
+-- What m can read of c directly
+CREATE FUNCTION pg_temp.reads() RETURNS JSONB LANGUAGE plpgsql AS $$
+DECLARE v JSONB;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := jsonb_build_object(
+    'manager', public.is_manager_of_user(pg_temp.id('c')),
+    'rotations', (SELECT count(*) FROM rotations WHERE user_id = pg_temp.id('c')),
+    'audit', (SELECT count(*) FROM rotation_audit WHERE user_id = pg_temp.id('c')),
+    'acks', (SELECT count(*) FROM rotation_acks WHERE user_id = pg_temp.id('c')),
+    'dates', (SELECT count(*) FROM important_dates WHERE user_id = pg_temp.id('c')),
+    'share', (SELECT count(*) FROM share_links WHERE user_id = pg_temp.id('c')));
+  PERFORM pg_temp.as_admin();
+  RETURN v;
+END $$;
+
+CREATE FUNCTION pg_temp.rot(p_key TEXT) RETURNS JSONB LANGUAGE sql AS $$
+  SELECT to_jsonb(r) FROM public.rotations r WHERE r.id = pg_temp.id(p_key)
+$$;
+
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X11OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X11OK' THEN
+      INSERT INTO x11_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+END $$;
+
+-- m manages org; c and d are accepted crew in paired positions p1 and q1; e is pending.
+-- c's rows, all written 20 days ago: r_past and r_held (m scheduled them), r_lockd (crew
+-- made, m locked it), r_old (crew made, runs past today), r_onb (crew made, onboard, later)
+-- and r_proj (a projection).
+DO $$
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x11-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m', 'c', 'd', 'e']) n;
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org'), 'X11 Org', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('c'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('d'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('e'), 'crew', NULL);
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v'), pg_temp.id('org'), 'X11 Vessel');
+  INSERT INTO crew_positions (id, vessel_id, title, rotation_pair_id) VALUES
+    (pg_temp.id('p1'), pg_temp.id('v'), 'X11 p1', NULL),
+    (pg_temp.id('q1'), pg_temp.id('v'), 'X11 q1', NULL);
+  UPDATE crew_positions SET rotation_pair_id = pg_temp.id('q1') WHERE id = pg_temp.id('p1');
+  UPDATE crew_positions SET rotation_pair_id = pg_temp.id('p1') WHERE id = pg_temp.id('q1');
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date) VALUES
+    (pg_temp.id('role_c'), pg_temp.id('p1'), pg_temp.id('c'), CURRENT_DATE - 50),
+    (pg_temp.id('role_d'), pg_temp.id('q1'), pg_temp.id('d'), CURRENT_DATE - 50),
+    (pg_temp.id('role_e'), pg_temp.id('p1'), pg_temp.id('e'), CURRENT_DATE - 50);
+
+  -- Written as m, so the audit log has an actor
+  PERFORM pg_temp.as_user('m');
+  PERFORM pg_temp.as_admin();
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected, created_via, locked) VALUES
+    (pg_temp.id('r_past'), pg_temp.id('c'), CURRENT_DATE - 30, CURRENT_DATE - 5, 'onboard', 'crew_a', false, 'manager', false),
+    (pg_temp.id('r_old'), pg_temp.id('c'), CURRENT_DATE - 4, CURRENT_DATE + 10, 'off', 'crew_a', false, 'crew', false),
+    (pg_temp.id('r_held'), pg_temp.id('c'), CURRENT_DATE + 11, CURRENT_DATE + 40, 'onboard', 'crew_a', false, 'manager', false),
+    (pg_temp.id('r_lockd'), pg_temp.id('c'), CURRENT_DATE + 45, CURRENT_DATE + 48, 'onboard', 'crew_a', false, 'crew', true),
+    (pg_temp.id('r_onb'), pg_temp.id('c'), CURRENT_DATE + 70, CURRENT_DATE + 75, 'onboard', 'crew_a', false, 'crew', false),
+    (pg_temp.id('r_proj'), pg_temp.id('c'), CURRENT_DATE - 12, CURRENT_DATE - 10, 'off', 'crew_a', true, 'crew', false);
+  INSERT INTO rotation_acks (rotation_id, user_id, delivered_at) VALUES (pg_temp.id('r_held'), pg_temp.id('c'), now());
+  INSERT INTO important_dates (user_id, date, label) VALUES (pg_temp.id('c'), CURRENT_DATE + 3, 'X11 date');
+  INSERT INTO share_links (user_id) VALUES (pg_temp.id('c'));
+  UPDATE rotation_audit SET created_at = created_at - interval '20 days';
+END $$;
+
+SELECT pg_temp.expect('X-11a: while it''s on, managers read everything as before', $b$
+DECLARE v JSONB := pg_temp.reads();
+BEGIN
+  PERFORM pg_temp.ok('m''s reads with access on: ' || v::text,
+    v = jsonb_build_object('manager', true, 'rotations', 6, 'audit', 6, 'acks', 1, 'dates', 1, 'share', 1));
+  PERFORM pg_temp.ok('accepted crew don''t start on',
+    NOT EXISTS (SELECT 1 FROM org_memberships WHERE manager_access_paused_at IS NOT NULL));
+END $b$);
+
+SELECT pg_temp.expect('X-11a: while it''s off, managers read nothing of the person directly', $b$
+DECLARE v JSONB; v_at TIMESTAMPTZ := pg_temp.switch(false);
+BEGIN
+  PERFORM pg_temp.ok('turning it off didn''t return the time', v_at = now());
+  v := pg_temp.reads();
+  PERFORM pg_temp.ok('m''s reads with access off: ' || v::text,
+    v = jsonb_build_object('manager', false, 'rotations', 0, 'audit', 0, 'acks', 0, 'dates', 0, 'share', 0));
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('c can''t read their own rows', (SELECT count(*) FROM rotations WHERE user_id = pg_temp.id('c')) = 6);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('anon lost EXECUTE on is_manager_of_user (share links need it)',
+    has_function_privilege('anon', 'public.is_manager_of_user(uuid)', 'EXECUTE'));
+  PERFORM pg_temp.ok('the new functions aren''t for signed-in users only',
+    has_function_privilege('authenticated', 'public.set_manager_access(uuid, boolean)', 'EXECUTE')
+    AND has_function_privilege('authenticated', 'public.leave_organisation(uuid)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.set_manager_access(uuid, boolean)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.leave_organisation(uuid)', 'EXECUTE')
+    AND NOT has_function_privilege('service_role', 'public.set_manager_access(uuid, boolean)', 'EXECUTE')
+    AND NOT has_function_privilege('service_role', 'public.leave_organisation(uuid)', 'EXECUTE'));
+END $b$);
+
+SELECT pg_temp.expect('X-11b: while it''s off, every manager write is refused', $b$
+DECLARE v TEXT; v_save JSONB; v_date UUID;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v_save := public.manager_apply_rotation_batch(jsonb_build_array(jsonb_build_object('user_id', pg_temp.id('c'),
+    'start_date', CURRENT_DATE + 80, 'end_date', CURRENT_DATE + 82, 'rotation_type', 'off', 'crew_member', 'crew_a')));
+  v_date := public.manager_add_important_date(p_user_id => pg_temp.id('c'), p_date => CURRENT_DATE + 4, p_label => 'X11 m date');
+  PERFORM pg_temp.switch(false);
+  PERFORM pg_temp.as_user('m');
+  FOREACH v IN ARRAY ARRAY[
+    format('SELECT public.manager_upsert_rotation(%L, CURRENT_DATE + 90, CURRENT_DATE + 91, ''off'', ''crew_a'')', pg_temp.id('c')),
+    format('SELECT public.manager_upsert_rotation(%L, CURRENT_DATE + 11, CURRENT_DATE + 41, ''onboard'', ''crew_a'', %L)', pg_temp.id('c'), pg_temp.id('r_held')),
+    format('SELECT public.manager_bulk_create_rotations(%L, %L::jsonb)', pg_temp.id('c'),
+      jsonb_build_array(jsonb_build_object('start_date', CURRENT_DATE + 90, 'end_date', CURRENT_DATE + 91, 'rotation_type', 'off', 'crew_member', 'crew_a'))),
+    format('SELECT public.manager_apply_rotation_batch(%L::jsonb)',
+      jsonb_build_array(jsonb_build_object('user_id', pg_temp.id('c'), 'start_date', CURRENT_DATE + 90,
+        'end_date', CURRENT_DATE + 91, 'rotation_type', 'off', 'crew_member', 'crew_a'))),
+    format('SELECT public.manager_apply_rotation_batch(''[]''::jsonb, ARRAY[%L]::uuid[])', pg_temp.id('r_held')),
+    format('SELECT public.manager_undo_rotation_batch(%L)', v_save->>'batch_id'),
+    format('SELECT public.manager_delete_rotation(%L)', pg_temp.id('r_held')),
+    format('SELECT public.manager_set_rotation_lock(%L, true)', pg_temp.id('r_held')),
+    format('SELECT public.manager_set_rotation_lock(%L, false)', pg_temp.id('r_lockd')),
+    format('SELECT public.manager_add_important_date(p_user_id => %L, p_date => CURRENT_DATE, p_label => ''X11'')', pg_temp.id('c')),
+    format('SELECT public.manager_delete_important_date(%L)', v_date)
+  ] LOOP
+    PERFORM pg_temp.ok('a manager write while access is off worked: ' || v::text, pg_temp.try(v) <> 'ok');
+  END LOOP;
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a refused write changed c''s rows',
+    (SELECT count(*) FROM rotations WHERE user_id = pg_temp.id('c')) = 7
+    AND pg_temp.rot('r_held')->>'end_date' = (CURRENT_DATE + 40)::text
+    AND (pg_temp.rot('r_lockd')->>'locked')::boolean
+    AND EXISTS (SELECT 1 FROM important_dates WHERE id = v_date));
+END $b$);
+
+SELECT pg_temp.expect('X-11c: the schedule shows the past to the day before, and the manager''s own days', $b$
+DECLARE v JSONB; v_cut DATE;
+BEGIN
+  -- Written today, before the pause: a crew row and a day m schedules
+  PERFORM pg_temp.as_user('c');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member)
+  VALUES (pg_temp.id('r_today'), pg_temp.id('c'), CURRENT_DATE - 20, CURRENT_DATE - 18, 'travel', 'crew_a');
+  PERFORM pg_temp.as_admin();
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via)
+  VALUES (pg_temp.id('r_new_held'), pg_temp.id('c'), CURRENT_DATE + 60, CURRENT_DATE + 62, 'off', 'crew_a', 'manager');
+  v := pg_temp.schedule();
+  PERFORM pg_temp.ok('with access on, the schedule isn''t all of c''s confirmed rows: ' || v::text,
+    v ?& ARRAY['r_past', 'r_old', 'r_held', 'r_lockd', 'r_onb', 'r_today', 'r_new_held'] AND NOT v ? 'r_proj');
+
+  PERFORM pg_temp.switch(false);
+  v_cut := pg_temp.cut();
+  PERFORM pg_temp.ok('the cut isn''t the UTC day before', v_cut = (now() AT TIME ZONE 'UTC')::date - 1);
+  v := pg_temp.schedule();
+  PERFORM pg_temp.ok('with access off, the schedule isn''t the past and m''s days: ' || v::text,
+    v = jsonb_build_object(
+      'r_past', CURRENT_DATE - 5,
+      'r_old', LEAST(CURRENT_DATE + 10, v_cut),
+      'r_held', CURRENT_DATE + 40,
+      'r_lockd', CURRENT_DATE + 48));
+END $b$);
+
+SELECT pg_temp.expect('X-11c: a day the manager holds that changed on the pause day is hidden too', $b$
+DECLARE v JSONB;
+BEGIN
+  -- A row c made, written on the pause day and locked by m after
+  PERFORM pg_temp.as_user('m');
+  PERFORM public.manager_set_rotation_lock(pg_temp.id('r_onb'), true);
+  PERFORM pg_temp.switch(false);
+  v := pg_temp.schedule();
+  PERFORM pg_temp.ok('a held row written on the pause day was shown: ' || v::text, NOT v ? 'r_onb' AND v ? 'r_held');
+  -- A pause that started 10 days ago: days written since are hidden
+  UPDATE org_memberships SET manager_access_paused_at = now() - interval '10 days'
+   WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('c');
+  UPDATE rotation_audit SET created_at = now() - interval '5 days' WHERE rotation_id = pg_temp.id('r_held');
+  v := pg_temp.schedule();
+  PERFORM pg_temp.ok('ten days in, the schedule isn''t the past before the pause day plus m''s days at full length: ' || v::text,
+    v = jsonb_build_object('r_past', CURRENT_DATE - 5, 'r_lockd', CURRENT_DATE + 48));
+END $b$);
+
+SELECT pg_temp.expect('X-11d: on again restores everything; off twice keeps the first time', $b$
+DECLARE v JSONB; v_at TIMESTAMPTZ;
+BEGIN
+  PERFORM pg_temp.switch(false);
+  UPDATE org_memberships SET manager_access_paused_at = now() - interval '3 days'
+   WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('c');
+  v_at := pg_temp.switch(false);
+  PERFORM pg_temp.ok('off again moved the time', v_at = now() - interval '3 days');
+  PERFORM pg_temp.as_user('c');
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member)
+  VALUES (pg_temp.id('r_while'), pg_temp.id('c'), CURRENT_DATE + 50, CURRENT_DATE + 52, 'off', 'crew_a');
+  PERFORM pg_temp.ok('c''s row while off isn''t hidden', NOT pg_temp.schedule() ? 'r_while');
+  v_at := pg_temp.switch(true);
+  PERFORM pg_temp.ok('on didn''t return NULL', v_at IS NULL);
+  v := pg_temp.reads();
+  PERFORM pg_temp.ok('on again, m''s reads aren''t everything: ' || v::text,
+    v = jsonb_build_object('manager', true, 'rotations', 7, 'audit', 7, 'acks', 1, 'dates', 1, 'share', 1));
+  v := pg_temp.schedule();
+  PERFORM pg_temp.ok('on again, the schedule isn''t everything: ' || v::text,
+    v ?& ARRAY['r_past', 'r_old', 'r_held', 'r_lockd', 'r_onb', 'r_while'] AND v->>'r_old' = (CURRENT_DATE + 10)::text);
+  PERFORM pg_temp.as_user('m');
+  PERFORM public.manager_upsert_rotation(pg_temp.id('c'), CURRENT_DATE + 90, CURRENT_DATE + 91, 'off', 'crew_a');
+END $b$);
+
+SELECT pg_temp.expect('X-11e: only the crew member can change it', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.try(format('SELECT public.set_manager_access(%L, false)', pg_temp.id('org')));
+  PERFORM pg_temp.ok('the manager (their own membership) got ' || v, v LIKE 'RT409%');
+  v := pg_temp.try(format('UPDATE org_memberships SET manager_access_paused_at = now() WHERE user_id = %L', pg_temp.id('c')));
+  PERFORM pg_temp.ok('the manager''s direct update got ' || v, v LIKE '42501%');
+  PERFORM pg_temp.as_user('c');
+  v := pg_temp.try(format('UPDATE org_memberships SET manager_access_paused_at = now() WHERE user_id = %L', pg_temp.id('c')));
+  PERFORM pg_temp.ok('c''s direct update got ' || v, v LIKE '42501%');
+  v := pg_temp.try(format('SELECT public.set_manager_access(%L, false)', gen_random_uuid()));
+  PERFORM pg_temp.ok('an organisation they''re not in got ' || v, v LIKE 'RT409%');
+  v := pg_temp.try(format('SELECT public.set_manager_access(%L, NULL)', pg_temp.id('org')));
+  PERFORM pg_temp.ok('no value got ' || v, v LIKE '42501%');
+  PERFORM pg_temp.as_user('e');
+  v := pg_temp.try(format('SELECT public.set_manager_access(%L, false)', pg_temp.id('org')));
+  PERFORM pg_temp.ok('a pending invite got ' || v, v LIKE 'RT409%');
+  PERFORM set_config('request.jwt.claims', '', true);
+  PERFORM set_config('role', 'anon', true);
+  v := pg_temp.try(format('SELECT public.set_manager_access(%L, false)', pg_temp.id('org')));
+  PERFORM pg_temp.ok('anon got ' || v, v LIKE '42501%');
+  PERFORM pg_temp.as_admin();
+  v := pg_temp.try(format('UPDATE org_memberships SET manager_access_paused_at = now() WHERE user_id = %L', pg_temp.id('e')));
+  PERFORM pg_temp.ok('a pending row could be off: ' || v::text, v LIKE '23514%');
+  v := pg_temp.try(format('UPDATE org_memberships SET manager_access_paused_at = now() WHERE user_id = %L', pg_temp.id('m')));
+  PERFORM pg_temp.ok('a manager''s row could be off: ' || v::text, v LIKE '23514%');
+  PERFORM pg_temp.ok('nothing is off',
+    NOT EXISTS (SELECT 1 FROM org_memberships WHERE manager_access_paused_at IS NOT NULL));
+END $b$);
+
+SELECT pg_temp.expect('X-11f: while it''s off, only the manager''s own onboard days block the pair', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.try(format('SELECT public.manager_upsert_rotation(%L, CURRENT_DATE + 71, CURRENT_DATE + 72, ''onboard'', ''crew_a'')', pg_temp.id('d')));
+  PERFORM pg_temp.ok('with access on, c''s crew-made onboard days didn''t block d: ' || v::text, v LIKE '%Partner-pair overlap%');
+  PERFORM pg_temp.switch(false);
+  PERFORM pg_temp.as_user('m');
+  v := pg_temp.try(format('SELECT public.manager_upsert_rotation(%L, CURRENT_DATE + 20, CURRENT_DATE + 22, ''onboard'', ''crew_a'')', pg_temp.id('d')));
+  PERFORM pg_temp.ok('over c''s manager-made onboard days got ' || v, v LIKE '%Partner-pair overlap%');
+  v := pg_temp.try(format('SELECT public.manager_upsert_rotation(%L, CURRENT_DATE + 46, CURRENT_DATE + 46, ''onboard'', ''crew_a'')', pg_temp.id('d')));
+  PERFORM pg_temp.ok('over c''s locked onboard day got ' || v, v LIKE '%Partner-pair overlap%');
+  v := pg_temp.try(format('SELECT public.manager_upsert_rotation(%L, CURRENT_DATE + 71, CURRENT_DATE + 72, ''onboard'', ''crew_a'')', pg_temp.id('d')));
+  PERFORM pg_temp.ok('over c''s crew-made onboard days got ' || v, v = 'ok');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the pair check for d isn''t c''s position, or c''s still counts while off',
+    public.managed_rotation_pair(pg_temp.id('d')) = pg_temp.id('p1')
+    AND public.managed_rotation_pair(pg_temp.id('c')) IS NULL);
+END $b$);
+
+SELECT pg_temp.expect('X-11g: while it''s off, the manager''s days stay the manager''s on the crew side', $b$
+DECLARE v_held JSONB := pg_temp.rot('r_held'); v_lockd JSONB := pg_temp.rot('r_lockd'); n INT;
+BEGIN
+  PERFORM pg_temp.switch(false);
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('c isn''t managed crew while off', public.is_managed_crew(pg_temp.id('c')));
+  UPDATE rotations SET rotation_type = 'off', end_date = CURRENT_DATE + 30 WHERE id = pg_temp.id('r_held');
+  UPDATE rotations SET locked = false, rotation_type = 'off' WHERE id = pg_temp.id('r_lockd');
+  DELETE FROM rotations WHERE id IN (pg_temp.id('r_held'), pg_temp.id('r_lockd'));
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via)
+  VALUES (pg_temp.id('r_forged'), pg_temp.id('c'), CURRENT_DATE + 95, CURRENT_DATE + 96, 'off', 'crew_a', 'manager');
+  PERFORM public.clear_my_rotations(false);
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('c changed a day m scheduled',
+    (pg_temp.rot('r_held') - 'updated_at') = (v_held - 'updated_at'));
+  PERFORM pg_temp.ok('c changed a day m locked',
+    (pg_temp.rot('r_lockd') - 'updated_at') = (v_lockd - 'updated_at'));
+  PERFORM pg_temp.ok('c saved a row marked as m''s', NOT EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id('r_forged')));
+  SELECT count(*) INTO n FROM rotations WHERE user_id = pg_temp.id('c') AND is_projected IS NOT TRUE;
+  PERFORM pg_temp.ok('Reset All didn''t keep just m''s days: ' || n, n = 3
+    AND EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id('r_past')));
+END $b$);
+
+SELECT pg_temp.expect('X-11h: removed while off, the history kept stops the day before the pause', $b$
+DECLARE v JSONB; v_cut DATE;
+BEGIN
+  PERFORM pg_temp.switch(false);
+  UPDATE org_memberships SET manager_access_paused_at = now() - interval '10 days'
+   WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('c');
+  v_cut := pg_temp.cut();
+  PERFORM pg_temp.as_user('m');
+  DELETE FROM org_memberships WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('c');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('c''s membership wasn''t removed',
+    NOT EXISTS (SELECT 1 FROM org_memberships WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('c')));
+  PERFORM pg_temp.ok('the kept history doesn''t stop the day before the pause',
+    (SELECT until FROM removed_crew_history WHERE assignment_id = pg_temp.id('role_c')) = v_cut);
+  v := pg_temp.schedule();
+  PERFORM pg_temp.ok('as former crew, the schedule isn''t cut there: ' || v::text,
+    v = jsonb_build_object('r_past', LEAST(CURRENT_DATE - 5, v_cut)));
+END $b$);
+
+SELECT pg_temp.expect('X-11i: accepting another organisation''s invite gives that organisation''s managers access', $b$
+DECLARE v_id UUID; v_version UUID;
+BEGIN
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org2'), 'X11 Org Two', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('org2'), pg_temp.id('m'), 'manager', now() - interval '400 days');
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v2'), pg_temp.id('org2'), 'X11 Vessel Two');
+  INSERT INTO crew_positions (id, vessel_id, title) VALUES (pg_temp.id('x1'), pg_temp.id('v2'), 'X11 x1');
+  INSERT INTO org_memberships (org_id, user_id, role) VALUES (pg_temp.id('org2'), pg_temp.id('c'), 'crew');
+  INSERT INTO crew_assignments (position_id, user_id, start_date) VALUES (pg_temp.id('x1'), pg_temp.id('c'), CURRENT_DATE);
+  PERFORM pg_temp.switch(false);
+  PERFORM pg_temp.ok('m has access while the invite is pending', NOT (pg_temp.reads()->>'manager')::boolean);
+  SELECT m.id, m.invite_version INTO v_id, v_version FROM org_memberships m
+   WHERE m.org_id = pg_temp.id('org2') AND m.user_id = pg_temp.id('c');
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('accepting failed', public.respond_to_org_invite(v_id, v_version, true) = 'accepted');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('accepting doesn''t start on',
+    (SELECT manager_access_paused_at FROM org_memberships WHERE id = v_id) IS NULL);
+  PERFORM pg_temp.ok('the other organisation''s manager has no access', (pg_temp.reads()->>'manager')::boolean);
+END $b$);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x11_failed) THEN
+    RAISE EXCEPTION 'X-11 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x11_failed);
+  END IF;
+END $$;
+ROLLBACK;
+SELECT 'X11_OK';
+SQL
+
+# ---------------------------------------------------------------------------
+# X-12 Fixture: crew leave an organisation (034)
+#
+# leave_organisation deletes the caller's own accepted crew membership, so the 025/033
+# trigger ends their roles yesterday, deletes future ones and keeps the history. It's false
+# for a manager's membership, a pending invite or no membership.
+# ---------------------------------------------------------------------------
+echo "==> Running X-12 fixture (leaving an organisation)..."
+
+run_fixture "X-12" X12_OK "crew can leave an organisation, and the manager keeps the past" <<'SQL'
+BEGIN;
+CREATE TEMP TABLE x12_failed (ord SERIAL, label TEXT, detail TEXT);
+
+CREATE FUNCTION pg_temp.id(p TEXT) RETURNS UUID LANGUAGE sql IMMUTABLE AS
+$$ SELECT md5('x12-' || p)::uuid $$;
+
+CREATE FUNCTION pg_temp.as_user(p TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', pg_temp.id(p))::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+END $$;
+
+CREATE FUNCTION pg_temp.as_admin() RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+END $$;
+
+CREATE FUNCTION pg_temp.ok(p_label TEXT, p_pass BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_pass IS NOT TRUE THEN RAISE EXCEPTION '%', p_label; END IF;
+END $$;
+
+-- leave_organisation as a user: its result, or the SQLSTATE it raised
+CREATE FUNCTION pg_temp.leave(p_user TEXT, p_org UUID) RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user(p_user);
+  v := public.leave_organisation(p_org)::text;
+  PERFORM pg_temp.as_admin();
+  RETURN v;
+EXCEPTION WHEN OTHERS THEN
+  PERFORM pg_temp.as_admin();
+  RETURN SQLSTATE;
+END $$;
+
+CREATE FUNCTION pg_temp.expect(p_label TEXT, p_body TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  BEGIN
+    EXECUTE 'DO $case$ ' || p_body || ' $case$';
+    RAISE EXCEPTION 'undo the case' USING ERRCODE = 'X12OK';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE <> 'X12OK' THEN
+      INSERT INTO x12_failed (label, detail) VALUES (p_label, SQLSTATE || ' ' || SQLERRM);
+    END IF;
+  END;
+END $$;
+
+-- m manages org. c is accepted crew with a current role and a future one, and a day m
+-- scheduled. e is pending.
+DO $$
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  SELECT pg_temp.id(n), 'x12-' || n || '-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated'
+  FROM unnest(ARRAY['m', 'c', 'e']) n;
+  INSERT INTO organizations (id, name, created_by) VALUES (pg_temp.id('org'), 'X12 Org', pg_temp.id('m'));
+  INSERT INTO org_memberships (org_id, user_id, role, accepted_at) VALUES
+    (pg_temp.id('org'), pg_temp.id('m'), 'manager', now() - interval '400 days'),
+    (pg_temp.id('org'), pg_temp.id('c'), 'crew', now() - interval '60 days'),
+    (pg_temp.id('org'), pg_temp.id('e'), 'crew', NULL);
+  INSERT INTO vessels (id, org_id, name) VALUES (pg_temp.id('v'), pg_temp.id('org'), 'X12 Vessel');
+  INSERT INTO crew_positions (id, vessel_id, title) VALUES
+    (pg_temp.id('p1'), pg_temp.id('v'), 'X12 p1'),
+    (pg_temp.id('p2'), pg_temp.id('v'), 'X12 p2');
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date, end_date) VALUES
+    (pg_temp.id('role_c'), pg_temp.id('p1'), pg_temp.id('c'), CURRENT_DATE - 50, CURRENT_DATE + 9),
+    (pg_temp.id('role_c2'), pg_temp.id('p2'), pg_temp.id('c'), CURRENT_DATE + 10, NULL),
+    (pg_temp.id('role_e'), pg_temp.id('p1'), pg_temp.id('e'), CURRENT_DATE - 50, NULL);
+  -- Written as m, so the audit log has an actor
+  PERFORM pg_temp.as_user('m');
+  PERFORM pg_temp.as_admin();
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected, created_via, locked) VALUES
+    (pg_temp.id('r_held'), pg_temp.id('c'), CURRENT_DATE + 5, CURRENT_DATE + 15, 'onboard', 'crew_a', false, 'manager', true);
+END $$;
+
+SELECT pg_temp.expect('crew leave: roles end yesterday, future ones go, history is kept', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('c isn''t managed crew to start with', public.is_managed_crew(pg_temp.id('c')));
+  PERFORM pg_temp.as_admin();
+  v := pg_temp.leave('c', pg_temp.id('org'));
+  PERFORM pg_temp.ok('leaving gave ' || v, v = 'true');
+  PERFORM pg_temp.ok('the membership is still there',
+    NOT EXISTS (SELECT 1 FROM org_memberships WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('c')));
+  PERFORM pg_temp.ok('the current role didn''t end yesterday',
+    (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_c')) = CURRENT_DATE - 1);
+  PERFORM pg_temp.ok('the future role is still there', NOT EXISTS (SELECT 1 FROM crew_assignments WHERE id = pg_temp.id('role_c2')));
+  PERFORM pg_temp.ok('the history isn''t kept to yesterday',
+    (SELECT until FROM removed_crew_history WHERE assignment_id = pg_temp.id('role_c')) = CURRENT_DATE - 1);
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('c is still managed crew', NOT public.is_managed_crew(pg_temp.id('c')));
+  DELETE FROM rotations WHERE id = pg_temp.id('r_held');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the day m locked isn''t c''s after leaving', NOT EXISTS (SELECT 1 FROM rotations WHERE id = pg_temp.id('r_held')));
+  v := pg_temp.leave('c', pg_temp.id('org'));
+  PERFORM pg_temp.ok('leaving again gave ' || v, v = 'false');
+END $b$);
+
+SELECT pg_temp.expect('leaving while off keeps history to the day before the pause', $b$
+DECLARE v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  PERFORM public.set_manager_access(pg_temp.id('org'), false);
+  PERFORM pg_temp.as_admin();
+  UPDATE org_memberships SET manager_access_paused_at = now() - interval '10 days'
+   WHERE org_id = pg_temp.id('org') AND user_id = pg_temp.id('c');
+  v := pg_temp.leave('c', pg_temp.id('org'));
+  PERFORM pg_temp.ok('leaving gave ' || v, v = 'true');
+  PERFORM pg_temp.ok('the history isn''t kept to the day before the pause',
+    (SELECT until FROM removed_crew_history WHERE assignment_id = pg_temp.id('role_c'))
+      = ((now() - interval '10 days') AT TIME ZONE 'UTC')::date - 1);
+END $b$);
+
+SELECT pg_temp.expect('managers, pending invites and strangers can''t leave this way', $b$
+DECLARE v TEXT;
+BEGIN
+  v := pg_temp.leave('m', pg_temp.id('org'));
+  PERFORM pg_temp.ok('a manager leaving gave ' || v, v = 'false');
+  v := pg_temp.leave('e', pg_temp.id('org'));
+  PERFORM pg_temp.ok('a pending invite leaving gave ' || v, v = 'false');
+  v := pg_temp.leave('c', gen_random_uuid());
+  PERFORM pg_temp.ok('an organisation they''re not in gave ' || v, v = 'false');
+  v := pg_temp.leave('c', NULL);
+  PERFORM pg_temp.ok('no organisation gave ' || v, v = '42501');
+  PERFORM pg_temp.ok('a membership went',
+    (SELECT count(*) FROM org_memberships WHERE org_id = pg_temp.id('org')) = 3);
+  PERFORM pg_temp.ok('a role changed',
+    (SELECT end_date FROM crew_assignments WHERE id = pg_temp.id('role_c')) = CURRENT_DATE + 9
+    AND EXISTS (SELECT 1 FROM crew_assignments WHERE id = pg_temp.id('role_c2')));
+END $b$);
+
+SELECT pg_temp.expect('invited again after leaving, accepting starts with access on', $b$
+DECLARE v_id UUID; v_version UUID; v TEXT;
+BEGIN
+  PERFORM pg_temp.as_user('c');
+  PERFORM public.set_manager_access(pg_temp.id('org'), false);
+  PERFORM pg_temp.as_admin();
+  v := pg_temp.leave('c', pg_temp.id('org'));
+  PERFORM pg_temp.ok('leaving gave ' || v, v = 'true');
+  PERFORM pg_temp.as_user('m');
+  INSERT INTO org_memberships (org_id, user_id, role) VALUES (pg_temp.id('org'), pg_temp.id('c'), 'crew');
+  PERFORM pg_temp.as_admin();
+  SELECT m.id, m.invite_version INTO v_id, v_version FROM org_memberships m
+   WHERE m.org_id = pg_temp.id('org') AND m.user_id = pg_temp.id('c');
+  PERFORM pg_temp.as_user('c');
+  PERFORM pg_temp.ok('accepting failed', public.respond_to_org_invite(v_id, v_version, true) = 'accepted');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('accepting didn''t start with access on',
+    (SELECT manager_access_paused_at FROM org_memberships WHERE id = v_id) IS NULL);
+END $b$);
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM x12_failed) THEN
+    RAISE EXCEPTION 'X-12 FIXTURE FAILED:%', (SELECT string_agg(E'\n  - ' || label || ': ' || detail, '' ORDER BY ord) FROM x12_failed);
+  END IF;
+END $$;
+ROLLBACK;
+SELECT 'X12_OK';
+SQL
+
+# ---------------------------------------------------------------------------
 # SEC-01 Assertion: No SECURITY DEFINER function may be anon-executable
 #
 # Guards against the regression class where CREATE OR REPLACE FUNCTION in a
@@ -3125,4 +3701,4 @@ if [[ ${#FAILED[@]} -gt 0 ]]; then
 fi
 
 echo ""
-echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01 to X-10, R9-6 and SEC-01 checks passed."
+echo "==> migration-replay.sh complete. All migrations applied; P-02, P-04, X-01 to X-12, R9-6 and SEC-01 checks passed."
