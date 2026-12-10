@@ -14,6 +14,46 @@ export type Database = {
   }
   public: {
     Tables: {
+      agreed_locks: {
+        Row: {
+          end_date: string
+          group_id: string
+          id: string
+          locked_at: string
+          locked_by: string | null
+          start_date: string
+          unlocked_at: string | null
+          unlocked_by: string | null
+          updated_at: string
+          user_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          end_date: string
+          group_id: string
+          id?: string
+          locked_at?: string
+          locked_by?: string | null
+          start_date: string
+          unlocked_at?: string | null
+          unlocked_by?: string | null
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          end_date?: string
+          group_id?: string
+          id?: string
+          locked_at?: string
+          locked_by?: string | null
+          start_date?: string
+          unlocked_at?: string | null
+          unlocked_by?: string | null
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       crew_assignments: {
         Row: {
           created_at: string | null
@@ -293,6 +333,7 @@ export type Database = {
           invite_version: string
           invited_by: string | null
           inviter_verified: boolean
+          manager_access_paused_at: string | null
           org_id: string
           role: string
           user_id: string
@@ -305,6 +346,7 @@ export type Database = {
           invite_version?: string
           invited_by?: string | null
           inviter_verified?: boolean
+          manager_access_paused_at?: string | null
           org_id: string
           role?: string
           user_id: string
@@ -316,6 +358,7 @@ export type Database = {
           invite_version?: string
           invited_by?: string | null
           inviter_verified?: boolean
+          manager_access_paused_at?: string | null
           org_id?: string
           role?: string
           user_id?: string
@@ -683,6 +726,13 @@ export type Database = {
     }
     Functions: {
       accept_link_code: { Args: { code: string }; Returns: string }
+      agreed_lock_ranges: {
+        Args: { p_user_id: string }
+        Returns: {
+          end_date: string
+          start_date: string
+        }[]
+      }
       can_assign: {
         Args: { p_position_id: string; p_user_id: string }
         Returns: boolean
@@ -727,6 +777,7 @@ export type Database = {
       }
       is_org_creator: { Args: { p_org_id: string }; Returns: boolean }
       is_org_manager: { Args: { p_org_id: string }; Returns: boolean }
+      leave_organisation: { Args: { p_org_id: string }; Returns: boolean }
       list_my_org_invites: {
         Args: Record<PropertyKey, never>
         Returns: {
@@ -738,6 +789,21 @@ export type Database = {
           org_name: string
           role: string
           vessel_name: string
+        }[]
+      }
+      lock_agreed_range: {
+        Args: { p_end_date: string; p_start_date: string }
+        Returns: {
+          end_date: string
+          group_id: string
+          id: string
+          locked_at: string
+          locked_by: string | null
+          start_date: string
+          unlocked_at: string | null
+          unlocked_by: string | null
+          updated_at: string
+          user_id: string
         }[]
       }
       lock_partner_users: {
@@ -851,6 +917,25 @@ export type Database = {
       rotation_clear_time: {
         Args: { p_projected: boolean; p_user_id: string }
         Returns: string
+      }
+      set_manager_access: {
+        Args: { p_on: boolean; p_org_id: string }
+        Returns: string
+      }
+      unlock_agreed_range: {
+        Args: { p_group_id: string }
+        Returns: {
+          end_date: string
+          group_id: string
+          id: string
+          locked_at: string
+          locked_by: string | null
+          start_date: string
+          unlocked_at: string | null
+          unlocked_by: string | null
+          updated_at: string
+          user_id: string
+        }[]
       }
     }
     Enums: {
