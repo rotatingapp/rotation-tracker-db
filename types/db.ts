@@ -920,7 +920,7 @@ export type Database = {
       }
       set_manager_access: {
         Args: { p_on: boolean; p_org_id: string }
-        Returns: string
+        Returns: string | null
       }
       unlock_agreed_range: {
         Args: { p_group_id: string }
