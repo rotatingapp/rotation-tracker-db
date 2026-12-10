@@ -76,10 +76,12 @@ CREATE POLICY "People and partners can view agreed locks" ON public.agreed_locks
   USING ((user_id = (SELECT auth.uid())) OR (user_id = (SELECT public.get_partner_id())));
 
 -- The person's active ranges, for the caller or the caller's partner (nothing for anyone
--- else). It holds their profile (FOR KEY SHARE) until the write ends, so a lock can't land
--- between this check and the write: lock_agreed_range holds the profile FOR UPDATE.
--- SECURITY DEFINER: a row hold applies the update policy too, and only the person can update
--- their profile.
+-- else). It doesn't hold the profile: a direct delete or update holds the rotation row
+-- before the guards run, and Reset All holds the profile before the rows, so a hold here
+-- could leave a delete on one device and a Reset All on another each waiting on the other.
+-- A new row or an upload already holds the profile (rotation_clear_time), so a lock waits
+-- for it or it waits for the lock. A direct delete or update that races a new lock is the
+-- same as one made just before the lock.
 CREATE FUNCTION public.agreed_lock_ranges(p_user_id uuid)
 RETURNS TABLE(start_date date, end_date date)
 LANGUAGE plpgsql
@@ -93,7 +95,6 @@ BEGIN
          AND p_user_id IS DISTINCT FROM (SELECT public.get_partner_id())) THEN
     RETURN;
   END IF;
-  PERFORM 1 FROM public.profiles p WHERE p.id = p_user_id FOR KEY SHARE;
   RETURN QUERY
   SELECT l.start_date, l.end_date FROM public.agreed_locks l
    WHERE l.user_id = p_user_id AND l.unlocked_at IS NULL;
@@ -134,8 +135,8 @@ BEGIN
     RAISE EXCEPTION 'Your partner link changed: try again' USING ERRCODE = 'RT409';
   END IF;
 
-  -- Their profiles, in id order: a direct write on either person's days waits for this to
-  -- finish (see agreed_lock_ranges), and so does another lock
+  -- Their profiles, in id order: a new row or an upload on either person's days waits for
+  -- this to finish (see rotation_clear_time), and so does another lock
   INSERT INTO public.profiles (id) VALUES (v_me) ON CONFLICT (id) DO NOTHING;
   PERFORM 1 FROM public.profiles p WHERE p.id IN (v_me, v_partner) ORDER BY p.id FOR UPDATE;
 

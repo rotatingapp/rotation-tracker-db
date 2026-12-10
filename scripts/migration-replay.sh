@@ -3995,6 +3995,38 @@ BEGIN
     pg_temp.rot('d_before') IS NULL AND pg_temp.rot('d_after') IS NULL AND pg_temp.rot('d_proj') IS NULL);
 END $b$);
 
+-- A direct delete or update holds the rotation row before its triggers run, and Reset All
+-- holds the profile before the rows. So the guards must not wait on the profile there, or a
+-- delete from one device and a Reset All from another could each wait on the other. Checked
+-- with the profile row's xmax, which a row hold sets: q's profile hasn't been held before.
+SELECT pg_temp.expect('X-13d: a direct delete or update doesn''t hold the owner''s profile', $b$
+DECLARE v_lock UUID := gen_random_uuid();
+BEGIN
+  INSERT INTO auth.users (id, email, encrypted_password, email_confirmed_at, created_at, updated_at, raw_app_meta_data, raw_user_meta_data, aud, role)
+  VALUES (pg_temp.id('q'), 'x13-q-test@example.com', 'x', now(), now(), now(), '{}', '{}', 'authenticated', 'authenticated');
+  INSERT INTO profiles (id) VALUES (pg_temp.id('q')) ON CONFLICT (id) DO NOTHING;
+  INSERT INTO agreed_locks (group_id, user_id, start_date, end_date, locked_by)
+  VALUES (v_lock, pg_temp.id('q'), pg_temp.d(10), pg_temp.d(20), pg_temp.id('q'));
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected) VALUES
+    (pg_temp.id('q_in'), pg_temp.id('q'), pg_temp.d(12), pg_temp.d(14), 'off', 'crew_a', false),
+    (pg_temp.id('q_out'), pg_temp.id('q'), pg_temp.d(40), pg_temp.d(42), 'off', 'crew_a', false);
+  PERFORM pg_temp.ok('q''s profile was already held',
+    (SELECT xmax::text = '0' FROM profiles WHERE id = pg_temp.id('q')));
+  PERFORM pg_temp.as_user('q');
+  DELETE FROM rotations WHERE id IN (pg_temp.id('q_in'), pg_temp.id('q_out'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the delete didn''t keep the locked row and delete the other',
+    pg_temp.rot('q_in') IS NOT NULL AND pg_temp.rot('q_out') IS NULL);
+  PERFORM pg_temp.ok('a direct delete held the owner''s profile',
+    (SELECT xmax::text = '0' FROM profiles WHERE id = pg_temp.id('q')));
+  PERFORM pg_temp.as_user('q');
+  UPDATE rotations SET rotation_type = 'onboard' WHERE id = pg_temp.id('q_in');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('the update changed the locked row', pg_temp.rot('q_in')->>'rotation_type' = 'off');
+  PERFORM pg_temp.ok('a direct update held the owner''s profile',
+    (SELECT xmax::text = '0' FROM profiles WHERE id = pg_temp.id('q')));
+END $b$);
+
 -- Signed in as s while deleting: the audit log needs an actor for the rows it deletes, as for
 -- any account with rotations. This checks that the delete trigger doesn't stop the cascade.
 SELECT pg_temp.expect('X-13d: deleting an account still removes its locked rows and locks', $b$
