@@ -3975,6 +3975,26 @@ BEGIN
     NOT EXISTS (SELECT 1 FROM rotation_audit WHERE rotation_id IN (pg_temp.id('a_in'), pg_temp.id('b_in')) AND action = 'DELETE'));
 END $b$);
 
+SELECT pg_temp.expect('X-13d: a one-day row on the lock''s first or last day can''t be deleted', $b$
+BEGIN
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, is_projected) VALUES
+    (pg_temp.id('d_first'), pg_temp.id('a'), pg_temp.d(10), pg_temp.d(10), 'off', 'crew_a', false),
+    (pg_temp.id('d_last'), pg_temp.id('a'), pg_temp.d(20), pg_temp.d(20), 'off', 'crew_a', false),
+    (pg_temp.id('d_before'), pg_temp.id('a'), pg_temp.d(9), pg_temp.d(9), 'off', 'crew_a', false),
+    (pg_temp.id('d_after'), pg_temp.id('a'), pg_temp.d(21), pg_temp.d(21), 'off', 'crew_a', false),
+    (pg_temp.id('d_proj'), pg_temp.id('a'), pg_temp.d(8), pg_temp.d(10), 'off', 'crew_a', true);
+  PERFORM pg_temp.as_user('a');
+  DELETE FROM rotations WHERE id IN (pg_temp.id('d_first'), pg_temp.id('d_last'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a row on the lock''s first or last day was deleted',
+    pg_temp.rot('d_first') IS NOT NULL AND pg_temp.rot('d_last') IS NOT NULL);
+  PERFORM pg_temp.as_user('a');
+  DELETE FROM rotations WHERE id IN (pg_temp.id('d_before'), pg_temp.id('d_after'), pg_temp.id('d_proj'));
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a day just outside the lock, or a projection ending on its first day, wasn''t deleted',
+    pg_temp.rot('d_before') IS NULL AND pg_temp.rot('d_after') IS NULL AND pg_temp.rot('d_proj') IS NULL);
+END $b$);
+
 -- Signed in as s while deleting: the audit log needs an actor for the rows it deletes, as for
 -- any account with rotations. This checks that the delete trigger doesn't stop the cascade.
 SELECT pg_temp.expect('X-13d: deleting an account still removes its locked rows and locks', $b$
@@ -4143,6 +4163,21 @@ BEGIN
   PERFORM pg_temp.ok('s couldn''t unlock', pg_temp.n(format('SELECT * FROM unlock_agreed_range(%L)', v_group)) = 1);
   PERFORM pg_temp.as_admin();
   PERFORM pg_temp.ok('s still can''t add a row', pg_temp.add('s', 's_in', 's', 35, 35));
+END $b$);
+
+-- The guard checks the ranges of the row's owner, not of the person writing
+SELECT pg_temp.expect('X-13h: a lock on one partner''s days only stops writes to that person''s days', $b$
+BEGIN
+  PERFORM pg_temp.ok('s''s row wasn''t saved', pg_temp.add('s', 's_row', 's', 33, 34));
+  PERFORM pg_temp.ok('s''s lock isn''t one row', (SELECT count(*) FROM pg_temp.lock('s', 30, 40)) = 1);
+  INSERT INTO partnerships (inviter_id, invitee_id, status) VALUES (pg_temp.id('s'), pg_temp.id('c'), 'accepted');
+  PERFORM pg_temp.ok('c''s row for s outside the lock wasn''t saved', pg_temp.add('c', 's_free', 's', 50, 50));
+  PERFORM pg_temp.ok('c''s row for s on s''s locked days was saved', NOT pg_temp.add('c', 's_by_c', 's', 35, 35));
+  PERFORM pg_temp.ok('c''s change to s''s locked row was saved', pg_temp.kept('c', 's_row', 'rotation_type = ''onboard'''));
+  PERFORM pg_temp.ok('c couldn''t add their own row on those days', pg_temp.add('c', 'c_own', 'c', 35, 35));
+  PERFORM pg_temp.ok('c couldn''t change their own row on those days', NOT pg_temp.kept('c', 'c_own', 'rotation_type = ''onboard'''));
+  PERFORM pg_temp.ok('s couldn''t add a row for c on those days', pg_temp.add('s', 's_for_c', 'c', 36, 36));
+  PERFORM pg_temp.ok('s couldn''t change c''s row on those days', NOT pg_temp.kept('s', 'c_own', 'rotation_type = ''off'''));
 END $b$);
 
 SELECT pg_temp.expect('X-13h: after unlinking, each keeps their half; a new partner sees and can unlock it', $b$
