@@ -4122,10 +4122,11 @@ END $b$);
 SELECT pg_temp.expect('X-13e: Reset All never dates a kept row back before a later clear', $b$
 DECLARE v_at TIMESTAMPTZ;
 BEGIN
-  -- Another device's Reset All started later and saved its time first
+  -- Another device's Reset All started later and saved its time first. a_in was changed
+  -- after that, but less than an hour from now, so only the saved time keeps it.
   PERFORM set_config('session_replication_role', 'replica', true);
   UPDATE profiles SET rotations_cleared_at = now() + interval '30 minutes' WHERE id = pg_temp.id('a');
-  UPDATE rotations SET updated_at = now() + interval '1 hour' WHERE id = pg_temp.id('a_in');
+  UPDATE rotations SET updated_at = now() + interval '45 minutes' WHERE id = pg_temp.id('a_in');
   UPDATE rotations SET updated_at = now() - interval '1 day' WHERE id = pg_temp.id('a_span');
   PERFORM set_config('session_replication_role', 'origin', true);
   PERFORM pg_temp.as_user('a');
@@ -4133,7 +4134,7 @@ BEGIN
   PERFORM pg_temp.as_admin();
   PERFORM pg_temp.ok('the clear time moved back', v_at = now() + interval '30 minutes');
   PERFORM pg_temp.ok('a kept row dated after the clear was moved back',
-    (pg_temp.rot('a_in')->>'updated_at')::timestamptz = now() + interval '1 hour');
+    (pg_temp.rot('a_in')->>'updated_at')::timestamptz = now() + interval '45 minutes');
   PERFORM pg_temp.ok('a kept row dated before it wasn''t dated now',
     (pg_temp.rot('a_span')->>'updated_at')::timestamptz = now());
 END $b$);
