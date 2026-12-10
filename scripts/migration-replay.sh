@@ -3332,6 +3332,33 @@ BEGIN
     v = jsonb_build_object('r_past', CURRENT_DATE - 5, 'r_lockd', CURRENT_DATE + 48));
 END $b$);
 
+-- Roles bound what a paused manager sees, as for an ended role: nothing from a role that
+-- ended before c accepted, nothing before a role started, and no held day after it ended
+SELECT pg_temp.expect('X-11c: while it''s off, only days inside c''s roles since accepting are shown', $b$
+DECLARE v UUID[];
+BEGIN
+  UPDATE crew_assignments SET end_date = CURRENT_DATE - 10 WHERE id = pg_temp.id('role_c');
+  INSERT INTO crew_assignments (id, position_id, user_id, start_date, end_date)
+  VALUES (pg_temp.id('role_c_old'), pg_temp.id('p1'), pg_temp.id('c'), CURRENT_DATE - 200, CURRENT_DATE - 70);
+  PERFORM pg_temp.as_user('m');
+  PERFORM pg_temp.as_admin();
+  INSERT INTO rotations (id, user_id, start_date, end_date, rotation_type, crew_member, created_via) VALUES
+    (pg_temp.id('r_pre'), pg_temp.id('c'), CURRENT_DATE - 150, CURRENT_DATE - 140, 'onboard', 'crew_a', 'crew'),
+    (pg_temp.id('r_gap'), pg_temp.id('c'), CURRENT_DATE - 58, CURRENT_DATE - 55, 'onboard', 'crew_a', 'crew');
+  UPDATE rotation_audit SET created_at = now() - interval '160 days' WHERE rotation_id = pg_temp.id('r_pre');
+  UPDATE rotation_audit SET created_at = now() - interval '59 days' WHERE rotation_id = pg_temp.id('r_gap');
+  PERFORM pg_temp.switch(false);
+  PERFORM pg_temp.as_user('m');
+  SELECT array_agg(rotation_id) INTO v
+    FROM public.get_vessel_rotations(pg_temp.id('v'), CURRENT_DATE - 300, CURRENT_DATE + 100)
+   WHERE user_id = pg_temp.id('c');
+  PERFORM pg_temp.as_admin();
+  PERFORM pg_temp.ok('a day in the ended role wasn''t shown', pg_temp.id('r_past') = ANY(v));
+  PERFORM pg_temp.ok('a day from a role that ended before c accepted was shown', NOT pg_temp.id('r_pre') = ANY(v));
+  PERFORM pg_temp.ok('a day before c''s role started was shown', NOT pg_temp.id('r_gap') = ANY(v));
+  PERFORM pg_temp.ok('a held day after c''s role ended was shown', NOT pg_temp.id('r_held') = ANY(v));
+END $b$);
+
 SELECT pg_temp.expect('X-11d: on again restores everything; off twice keeps the first time', $b$
 DECLARE v JSONB; v_at TIMESTAMPTZ;
 BEGIN
