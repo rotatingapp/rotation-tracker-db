@@ -3757,6 +3757,22 @@ BEGIN
   RETURN v;
 END $$;
 
+-- Turns the user triggers of rotations and profiles off or on, to set times the triggers would
+-- otherwise overwrite. Needs only table ownership (CI's postgres role isn't a superuser, so
+-- session_replication_role isn't allowed there). DDL is transactional, so a failed case
+-- rolls it back too.
+CREATE FUNCTION pg_temp.triggers(p_on BOOLEAN) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('role', 'postgres', true);
+  IF p_on THEN
+    ALTER TABLE public.rotations ENABLE TRIGGER USER;
+    ALTER TABLE public.profiles ENABLE TRIGGER USER;
+  ELSE
+    ALTER TABLE public.rotations DISABLE TRIGGER USER;
+    ALTER TABLE public.profiles DISABLE TRIGGER USER;
+  END IF;
+END $$;
+
 -- Changes a row as a user; true if the server kept its copy (dated now), false if the
 -- change was saved
 CREATE FUNCTION pg_temp.kept(p_by TEXT, p_key TEXT, p_set TEXT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
@@ -3764,9 +3780,9 @@ DECLARE v_before JSONB; v_after JSONB;
 BEGIN
   PERFORM pg_temp.as_admin();
   v_before := pg_temp.rot(p_key);
-  PERFORM set_config('session_replication_role', 'replica', true);
+  PERFORM pg_temp.triggers(false);
   UPDATE rotations SET updated_at = now() - interval '1 day' WHERE id = pg_temp.id(p_key);
-  PERFORM set_config('session_replication_role', 'origin', true);
+  PERFORM pg_temp.triggers(true);
   PERFORM pg_temp.as_user(p_by);
   EXECUTE format('UPDATE rotations SET %s WHERE id = %L', p_set, pg_temp.id(p_key));
   PERFORM pg_temp.as_admin();
@@ -3804,7 +3820,7 @@ BEGIN
     END IF;
   END;
   PERFORM pg_temp.as_admin();
-  PERFORM set_config('session_replication_role', 'origin', true);
+  PERFORM pg_temp.triggers(true);
 END $$;
 
 -- a and b are partners. a is crew managed by m. c is someone else, and s has no partner.
@@ -4072,9 +4088,9 @@ END $b$);
 SELECT pg_temp.expect('X-13e: Reset All keeps confirmed rows on locked days, dated at the clear', $b$
 DECLARE v_at TIMESTAMPTZ; v_audit BIGINT;
 BEGIN
-  PERFORM set_config('session_replication_role', 'replica', true);
+  PERFORM pg_temp.triggers(false);
   UPDATE rotations SET updated_at = now() - interval '1 day' WHERE user_id = pg_temp.id('a');
-  PERFORM set_config('session_replication_role', 'origin', true);
+  PERFORM pg_temp.triggers(true);
   SELECT count(*) INTO v_audit FROM rotation_audit WHERE rotation_id IN (pg_temp.id('a_in'), pg_temp.id('a_span'));
   PERFORM pg_temp.as_user('a');
   v_at := public.clear_my_rotations(false);
@@ -4106,9 +4122,9 @@ BEGIN
   PERFORM pg_temp.as_user('a');
   PERFORM public.unlock_agreed_range(pg_temp.grp('a', 60));
   PERFORM pg_temp.as_admin();
-  PERFORM set_config('session_replication_role', 'replica', true);
+  PERFORM pg_temp.triggers(false);
   UPDATE rotations SET updated_at = now() - interval '1 day' WHERE user_id = pg_temp.id('a');
-  PERFORM set_config('session_replication_role', 'origin', true);
+  PERFORM pg_temp.triggers(true);
   PERFORM pg_temp.as_user('a');
   PERFORM public.clear_my_rotations(false);
   PERFORM pg_temp.as_admin();
@@ -4124,11 +4140,11 @@ DECLARE v_at TIMESTAMPTZ;
 BEGIN
   -- Another device's Reset All started later and saved its time first. a_in was changed
   -- after that, but less than an hour from now, so only the saved time keeps it.
-  PERFORM set_config('session_replication_role', 'replica', true);
+  PERFORM pg_temp.triggers(false);
   UPDATE profiles SET rotations_cleared_at = now() + interval '30 minutes' WHERE id = pg_temp.id('a');
   UPDATE rotations SET updated_at = now() + interval '45 minutes' WHERE id = pg_temp.id('a_in');
   UPDATE rotations SET updated_at = now() - interval '1 day' WHERE id = pg_temp.id('a_span');
-  PERFORM set_config('session_replication_role', 'origin', true);
+  PERFORM pg_temp.triggers(true);
   PERFORM pg_temp.as_user('a');
   v_at := public.clear_my_rotations(false);
   PERFORM pg_temp.as_admin();
