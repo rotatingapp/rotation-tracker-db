@@ -771,6 +771,7 @@ export type Database = {
         Args: { p_assignment_id: string; p_position_id: string }
         Returns: boolean
       }
+      is_managed_crew: { Args: { p_user_id: string }; Returns: boolean }
       is_manager_of_user: {
         Args: { p_target_user_id: string }
         Returns: boolean
@@ -805,6 +806,12 @@ export type Database = {
           updated_at: string
           user_id: string
         }[]
+        SetofOptions: {
+          from: "*"
+          to: "agreed_locks"
+          isOneToOne: false
+          isSetofReturn: true
+        }
       }
       lock_partner_users: {
         Args: { p_a: string; p_b: string }
@@ -936,6 +943,12 @@ export type Database = {
           updated_at: string
           user_id: string
         }[]
+        SetofOptions: {
+          from: "*"
+          to: "agreed_locks"
+          isOneToOne: false
+          isSetofReturn: true
+        }
       }
     }
     Enums: {
